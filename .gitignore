@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 实验产出（大文件、中间结果）
+experiments/results/
+experiments/tmp/
+*.jsonl.gz
+*.parquet
+
+# 测试集软链或拷贝一律忽略
+gov_test_data/
+
+# 大文件兜底
+*.json
+!research/**/*.json
+!experiments/**/*.json
+*.docx
+*.pdf
+
+# 系统
+.DS_Store
