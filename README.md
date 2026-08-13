@@ -14,10 +14,16 @@
 - `research-wiki/` 区分设计记录、当前说明、参考事实、操作指南和临时材料；
 - `.claude/tools/check_agent_docs_consistent.py` 检查两份入口规则是否漂移。
 - 已只读分析旧 compare 代码、提交历史和历史结果存量，
-  `research-wiki/design/0002-legacy-compare-analysis.md` 已批准冻结；尚未据此选择新算法。
-- `research-wiki/design/0003-compare-requirements.md` 正在定义研究需求、逻辑契约和验收预算，尚待批准。
+  `research-wiki/design/0002-legacy-compare-analysis.md` 已批准冻结；
+- `research-wiki/design/0003-compare-requirements.md` 已批准研究需求、逻辑契约和暂定验收预算；
+- `research-wiki/design/0004-legacy-compatible-baseline.md` 已批准并落实旧语义兼容的优化研究基线；
+- 已实现旧 Markdown 分块与位置映射、exact、兼容 SimHash、精确召回 MIH、代表中心分组、SQLite 单一事实源、
+  有界分页、预算熔断、CLI 和 benchmark；
+- 57 个常规测试与 8 个真实测试通过；七个真实用例各 3 轮 benchmark 全部满足当前工程预算，详见
+  `research-wiki/reference/legacy-baseline-benchmark-2026-08-13.md`。
 
-算法源码、基线实验、测试和指标契约尚未建立，必须在对应研究设计批准后逐步落地。
+旧语义基线的**工程验收已完成**。文本关系质量、OCR 分层效果和律师复核价值尚未标注，不能据此宣称
+算法满足客户效果；下一阶段应先设计双轴标注与质量验收，再决定继续优化旧语义还是比较新算法。
 
 ## 关联位置
 
@@ -47,7 +53,11 @@
 GovDoc-compare/
 ├── AGENTS.md           # Agent 协作与研究执行规范
 ├── CLAUDE.md           # AGENTS.md 的同步镜像
+├── pyproject.toml      # Python 包和测试配置
 ├── .claude/tools/      # 轻量静态检查
+├── src/govdoc_compare/ # 已批准的研究基线实现
+├── tests/              # 合成、契约和外部真实用例测试
+├── research/           # benchmark 与安全结果检查脚本
 └── research-wiki/
     ├── design/         # 获批后冻结的设计记录
     ├── explanation/    # 当前有效机制及原因
@@ -64,11 +74,15 @@ Python 3.11，conda 环境复用 `GovDoc-SaaS`：
 conda run -n GovDoc-SaaS python <script>
 ```
 
-当前可用的基础架构检查：
+当前可用检查：
 
 ```bash
 conda run -n GovDoc-SaaS python .claude/tools/check_agent_docs_consistent.py .
+conda run -n GovDoc-SaaS python -m pytest -q
 ```
+
+实际运行、结果检查和真实 benchmark 步骤见
+`research-wiki/guides/run-legacy-compatible-baseline.md`。
 
 ## 研究纪律
 
