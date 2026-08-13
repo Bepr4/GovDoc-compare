@@ -13,8 +13,9 @@
 - `AGENTS.md` 与 `CLAUDE.md` 提供同步的 Agent 协作规则；
 - `research-wiki/` 区分设计记录、当前说明、参考事实、操作指南和临时材料；
 - `.claude/tools/check_agent_docs_consistent.py` 检查两份入口规则是否漂移。
-- 已只读分析旧 compare 代码、提交历史和历史结果存量，形成待批准的
-  `research-wiki/design/0002-legacy-compare-analysis.md`；尚未据此选择新算法。
+- 已只读分析旧 compare 代码、提交历史和历史结果存量，
+  `research-wiki/design/0002-legacy-compare-analysis.md` 已批准冻结；尚未据此选择新算法。
+- `research-wiki/design/0003-compare-requirements.md` 正在定义研究需求、逻辑契约和验收预算，尚待批准。
 
 算法源码、基线实验、测试和指标契约尚未建立，必须在对应研究设计批准后逐步落地。
 
