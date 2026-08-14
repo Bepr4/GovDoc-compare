@@ -45,7 +45,7 @@ from govdoc_compare.storage import (
     SCHEMA_VERSION,
 )
 from govdoc_compare.telemetry import Telemetry
-from govdoc_compare.text import parse_legacy_blocks
+from govdoc_compare.structured_text import parse_structured_blocks
 
 
 _DOCUMENT_ID_RE = re.compile(r"d[0-9]{4}")
@@ -70,7 +70,7 @@ def run_compare(
     *,
     case_id: str,
 ) -> RunSummary:
-    """Run the complete baseline and atomically publish a terminal directory."""
+    """Run the structure-aware candidate and atomically publish its result."""
 
     try:
         config.validate()
@@ -136,8 +136,10 @@ def run_compare(
             if string_id in exact_string_ids:
                 continue
             text = canonical_texts[string_id]
-            if len(text) < config.min_similar_chars:
-                continue
+            if len(text) < config.min_match_chars:
+                raise ResultInvariantError(
+                    "short canonical text reached fingerprinting"
+                )
             document_ids = canonical_documents[string_id]
             if len(document_ids) != 1:
                 raise ResultInvariantError(
@@ -212,10 +214,7 @@ def run_compare(
         storage.checkpoint_and_close()
         storage = None
         result_bytes = result_path.stat().st_size
-        result_budget = min(
-            config.max_result_bytes,
-            max(5 * 1024**2, 5 * total_input_bytes),
-        )
+        result_budget = _result_byte_budget(total_input_bytes, config.max_result_bytes)
         telemetry.set_size("result_bytes", result_bytes)
         telemetry.set_size("result_budget_bytes", result_budget)
         if result_bytes > result_budget:
@@ -335,7 +334,14 @@ def _ingest_documents(
     total_bytes = 0
     total_codepoints = 0
     total_blocks = 0
-    total_empty_blocks = 0
+    total_source_blocks = 0
+    total_short_prose_blocks = 0
+    total_short_table_rows = 0
+    total_layout_noise_blocks = 0
+    total_non_content_blocks = 0
+    total_table_parse_failed_blocks = 0
+    total_html_table_blocks = 0
+    total_pipe_table_blocks = 0
 
     for ordinal, document in enumerate(ordered):
         input_path = _validate_input_path(document.path, paths.output_dir)
@@ -360,12 +366,22 @@ def _ingest_documents(
             raise UnsupportedStudyScaleError("input size exceeds the study envelope")
 
         document_hash = hashlib.sha256(raw).hexdigest()
-        parsed = parse_legacy_blocks(source)
+        parsed = parse_structured_blocks(
+            source,
+            min_match_chars=config.min_match_chars,
+        )
         if parsed.max_source_block_codepoints > config.max_source_block_codepoints:
             raise UnsupportedStudyScaleError("source block exceeds the study envelope")
-        total_blocks += len(parsed.blocks)
-        total_empty_blocks += parsed.empty_block_count
-        if total_blocks > config.max_blocks:
+        total_source_blocks += len(parsed.source_blocks)
+        total_blocks += len(parsed.match_units)
+        total_short_prose_blocks += parsed.short_prose_blocks
+        total_short_table_rows += parsed.short_table_rows
+        total_layout_noise_blocks += parsed.layout_noise_blocks
+        total_non_content_blocks += parsed.non_content_blocks
+        total_table_parse_failed_blocks += parsed.table_parse_failed_blocks
+        total_html_table_blocks += parsed.html_table_blocks
+        total_pipe_table_blocks += parsed.pipe_table_blocks
+        if total_blocks > config.max_blocks or total_source_blocks > config.max_blocks:
             raise UnsupportedStudyScaleError("block count exceeds the study envelope")
 
         storage.insert_document(
@@ -375,32 +391,47 @@ def _ingest_documents(
             len(raw),
             len(source),
         )
-        for block in parsed.blocks:
-            display_hash = _text_hash(block.display_text)
-            canonical_hash = _text_hash(block.canonical_text)
-            display_id = storage.intern_string(block.display_text, display_hash)
-            canonical_id = storage.intern_string(block.canonical_text, canonical_hash)
-            block_id = (
-                "block-"
-                + hashlib.sha256(
-                    (
-                        f"{document.document_id}\0{document_hash}\0"
-                        f"{TEXT_PARSER_VERSION}\0{block.block_index}"
-                    ).encode("ascii")
-                ).hexdigest()
+        source_block_ids: dict[int, str] = {}
+        for source_block in parsed.source_blocks:
+            raw_markdown_hash = _text_hash(source_block.raw_markdown)
+            raw_markdown_id = storage.intern_string(
+                source_block.raw_markdown, raw_markdown_hash
             )
+            source_block_id = (
+                f"{document.document_id}-s{source_block.source_block_index:05d}"
+            )
+            storage.insert_source_block(
+                source_block_id=source_block_id,
+                document_id=document.document_id,
+                source_block_index=source_block.source_block_index,
+                block_kind=source_block.block_kind,
+                raw_markdown_string_id=raw_markdown_id,
+                source_start=source_block.source_span.start,
+                source_end=source_block.source_span.end,
+            )
+            source_block_ids[source_block.source_block_index] = source_block_id
+
+        for unit in parsed.match_units:
+            display_hash = _text_hash(unit.display_text)
+            canonical_hash = _text_hash(unit.canonical_text)
+            display_id = storage.intern_string(unit.display_text, display_hash)
+            canonical_id = storage.intern_string(unit.canonical_text, canonical_hash)
+            block_id = f"{document.document_id}-m{unit.block_index:05d}"
             occurrence_id = storage.insert_occurrence(
                 block_id=block_id,
                 document_id=document.document_id,
-                block_index=block.block_index,
+                block_index=unit.block_index,
+                source_block_id=source_block_ids[unit.source_block_index],
+                source_unit_index=unit.source_unit_index,
+                unit_kind=unit.unit_kind,
                 display_string_id=display_id,
                 canonical_string_id=canonical_id,
-                source_spans=block.source_spans,
+                source_spans=unit.source_spans,
             )
             canonical_occurrences[canonical_id].append(
                 (occurrence_id, document.document_id)
             )
-            canonical_texts[canonical_id] = block.canonical_text
+            canonical_texts[canonical_id] = unit.canonical_text
             canonical_documents[canonical_id].add(document.document_id)
             canonical_hashes[canonical_id] = canonical_hash
 
@@ -410,16 +441,29 @@ def _ingest_documents(
                 "sha256": document_hash,
                 "byte_size": len(raw),
                 "codepoint_count": len(source),
-                "block_count": len(parsed.blocks),
-                "source_block_count": parsed.source_block_count,
-                "empty_block_count": parsed.empty_block_count,
+                "block_count": len(parsed.match_units),
+                "source_block_count": len(parsed.source_blocks),
+                "short_prose_blocks": parsed.short_prose_blocks,
+                "short_table_rows": parsed.short_table_rows,
+                "layout_noise_blocks": parsed.layout_noise_blocks,
+                "non_content_blocks": parsed.non_content_blocks,
+                "table_parse_failed_blocks": parsed.table_parse_failed_blocks,
+                "html_table_blocks": parsed.html_table_blocks,
+                "pipe_table_blocks": parsed.pipe_table_blocks,
             }
         )
         telemetry.check_deadline()
 
     telemetry.set_count("documents", len(ordered))
     telemetry.set_count("blocks", total_blocks)
-    telemetry.set_count("empty_source_blocks", total_empty_blocks)
+    telemetry.set_count("source_blocks", total_source_blocks)
+    telemetry.set_count("short_prose_blocks", total_short_prose_blocks)
+    telemetry.set_count("short_table_rows", total_short_table_rows)
+    telemetry.set_count("layout_noise_blocks", total_layout_noise_blocks)
+    telemetry.set_count("non_content_blocks", total_non_content_blocks)
+    telemetry.set_count("table_parse_failed_blocks", total_table_parse_failed_blocks)
+    telemetry.set_count("html_table_blocks", total_html_table_blocks)
+    telemetry.set_count("pipe_table_blocks", total_pipe_table_blocks)
     telemetry.set_count("canonical_texts", len(canonical_texts))
     telemetry.set_size("input_bytes", total_bytes)
     telemetry.set_size("input_codepoints", total_codepoints)
@@ -481,6 +525,12 @@ def _prepare_paths(output_dir: Path) -> _PreparedPaths:
         temporary_root=temporary_root,
         output_dir=absolute_output,
     )
+
+
+def _result_byte_budget(input_bytes: int, absolute_limit: int) -> int:
+    """Apply the approved minimum, seven-times dynamic, and absolute limits."""
+
+    return min(absolute_limit, max(5 * 1024**2, 7 * input_bytes))
 
 
 def _validate_input_path(path: Path, output_dir: Path) -> Path:

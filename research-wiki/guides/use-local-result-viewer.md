@@ -46,7 +46,8 @@ conda run --no-capture-output -n GovDoc-SaaS \
 2. 在结果页切换 `Exact` 或 `Similar`；
 3. 使用长度、文档数和排序缩小清单；
 4. 选择一组查看完整文本、证据距离和 occurrences；
-5. 选择 occurrence 查看目标 block 前后各两个 block。
+5. 选择 occurrence 查看目标 source block 前后各两个原始块；
+6. schema v2 的表格项会标明“已提取第 N 行用于匹配”，并把提取文本和原始表格 Markdown 分开显示。
 
 按 `Ctrl+C` 停止服务。查看器不会自动打开浏览器，也不提供公网绑定、上传、下载或写入接口。
 
@@ -64,7 +65,7 @@ ssh -N -L 8765:127.0.0.1:8765 lihaoze@4090-server
 | 现象 | 原因与处理 |
 |---|---|
 | 运行未出现在列表 | 只列出含成功 manifest 的非 staging 目录；先用基线检查器核对运行状态 |
-| 显示“不支持的结果 schema” | 查看器当前只读 schema v1；不要修改数据库，应在新设计中增加新格式读取能力 |
+| 显示“不支持的结果 schema” | 查看器只读 schema v1 和 v2；不要修改数据库，先确认结果是否来自未知新版本 |
 | 结果库不存在或无法读取 | 检查实验是否完整发布，不要从 staging、失败目录或外部路径打开 |
 | 页面只有空类别 | 该类别可能确实没有组，先清除长度和文档数筛选 |
 | 只显示 `d0001`，没有文件名 | 启动时未提供 data root，或当前文件摘要与当次 manifest 不一致；不要按排序猜测名称 |
@@ -77,9 +78,11 @@ ssh -N -L 8765:127.0.0.1:8765 lihaoze@4090-server
 
 2026-08-14 使用 Node `v20.20.2`、npm `10.8.2` 和 `GovDoc-SaaS` conda 环境验证：
 
-- 前端 6 项组件测试通过，生产构建通过；
-- Python 全量测试 71 项通过，8 项依赖 `GOVDOC_COMPARE_DATA_ROOT` 的真实数据测试按配置跳过；
-- 另以匿名用例 `004-2` 的现有成功结果启动生产服务，静态页、运行概要、exact/similar 清单与详情、上下文
-  请求均返回 HTTP 200，并通过摘要匹配解析出 2/2 个真实 Markdown basename；
-- smoke 前后 `result.sqlite3` 的 SHA-256 一致，确认查看器未回写结果；
+- 前端 7 项组件测试通过，生产构建通过；
+- Python 常规测试 80 项通过；七个真实用例的结构感知 benchmark 各完成 1 次；
+- 组件测试确认表格匹配显示提取行、按父 source block 请求上下文、原始 HTML 以文本显示而不生成 DOM 表格；
+- 以 `001-2` 的历史 schema v1 和本轮 schema v2 成功结果启动生产服务；静态页、运行概要、exact 详情和
+  上下文请求均返回 HTTP 200，并通过摘要匹配解析出 2/2 个真实 Markdown basename；
+- v2 smoke 从一个真实 table-row exact occurrence 定位到父 HTML 表格 source block，并取得原始 Markdown；
+- POST 返回 HTTP 405；smoke 前后两份 `result.sqlite3` 的 SHA-256 均一致，确认查看器未回写结果；
 - 本轮未使用 GUI 浏览器做人工视觉回归；关键交互由组件测试覆盖，页面人眼观感仍应由使用者实际浏览结果时确认。

@@ -52,7 +52,7 @@ def test_catalog_rejects_symlink_and_unknown_schema(tmp_path) -> None:
     outside.mkdir()
     (results / "linked").symlink_to(outside, target_is_directory=True)
     connection = sqlite3.connect(run / "result.sqlite3")
-    connection.execute("PRAGMA user_version = 2")
+    connection.execute("PRAGMA user_version = 3")
     connection.commit()
     connection.close()
 
@@ -61,7 +61,7 @@ def test_catalog_rejects_symlink_and_unknown_schema(tmp_path) -> None:
 
     assert len(page["items"]) == 1
     assert page["items"][0]["available"] is False
-    assert page["items"][0]["error"] == "不支持的结果 schema: 2"
+    assert page["items"][0]["error"] == "不支持的结果 schema: 3"
     with pytest.raises(CatalogError):
         catalog.resolve_run("../outside")
     with pytest.raises(CatalogError):

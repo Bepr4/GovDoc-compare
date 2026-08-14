@@ -44,6 +44,45 @@ class LegacyParseResult:
 
 
 @dataclass(frozen=True)
+class SourceBlock:
+    """One original Markdown region retained once for context."""
+
+    source_block_index: int
+    block_kind: str
+    raw_markdown: str
+    source_span: SourceSpan
+
+
+@dataclass(frozen=True)
+class MatchUnit:
+    """One eligible prose block or extracted table row."""
+
+    block_index: int
+    source_block_index: int
+    source_unit_index: int
+    unit_kind: str
+    display_text: str
+    canonical_text: str
+    source_spans: tuple[SourceSpan, ...]
+
+
+@dataclass(frozen=True)
+class StructuredParseResult:
+    """Structure-aware source blocks, match units, and safe diagnostics."""
+
+    source_blocks: tuple[SourceBlock, ...]
+    match_units: tuple[MatchUnit, ...]
+    short_prose_blocks: int
+    short_table_rows: int
+    layout_noise_blocks: int
+    non_content_blocks: int
+    table_parse_failed_blocks: int
+    html_table_blocks: int
+    pipe_table_blocks: int
+    max_source_block_codepoints: int
+
+
+@dataclass(frozen=True)
 class CanonicalRecord:
     """A deduplicated canonical string eligible for similar matching."""
 

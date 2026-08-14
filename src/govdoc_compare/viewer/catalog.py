@@ -11,7 +11,7 @@ import re
 import sqlite3
 from typing import Any
 
-from govdoc_compare.storage import SCHEMA_VERSION
+from govdoc_compare.storage import SUPPORTED_SCHEMA_VERSIONS
 
 
 _RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}")
@@ -34,6 +34,14 @@ _SAFE_COUNT_NAMES = (
     "documents",
     "blocks",
     "empty_source_blocks",
+    "source_blocks",
+    "short_prose_blocks",
+    "short_table_rows",
+    "layout_noise_blocks",
+    "non_content_blocks",
+    "table_parse_failed_blocks",
+    "html_table_blocks",
+    "pipe_table_blocks",
     "canonical_texts",
     "exact_groups",
     "fingerprints",
@@ -145,7 +153,9 @@ class ResultCatalog:
             raise CatalogError("run escapes results root")
         record = self._inspect_child(candidate)
         if record is None or not record.available:
-            raise CatalogError(record.error if record is not None else "run is unavailable")
+            raise CatalogError(
+                record.error if record is not None else "run is unavailable"
+            )
         return resolved
 
     def get_record(self, run_id: str) -> RunRecord:
@@ -181,7 +191,11 @@ class ResultCatalog:
             },
             "config": {
                 name: value
-                for name in ("hamming_threshold", "min_similar_chars")
+                for name in (
+                    "hamming_threshold",
+                    "min_match_chars",
+                    "min_similar_chars",
+                )
                 if (value := _optional_int(config.get(name))) is not None
             },
             "algorithms": {
@@ -200,11 +214,14 @@ class ResultCatalog:
                         if name == "result_schema"
                         else _safe_algorithm_id(algorithms.get(name))
                     )
-                ) is not None
+                )
+                is not None
             },
             "git": {
                 "commit": _safe_git_commit(git.get("commit")),
-                "dirty": git.get("dirty") if isinstance(git.get("dirty"), bool) else None,
+                "dirty": git.get("dirty")
+                if isinstance(git.get("dirty"), bool)
+                else None,
             },
         }
 
@@ -253,7 +270,7 @@ class ResultCatalog:
             connection = _open_read_only(database_path)
             try:
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-                if version != SCHEMA_VERSION:
+                if version not in SUPPORTED_SCHEMA_VERSIONS:
                     return RunRecord(
                         **safe,
                         available=False,
@@ -261,7 +278,9 @@ class ResultCatalog:
                     )
                 counts = {
                     table: int(
-                        connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                        connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[
+                            0
+                        ]
                     )
                     for table in ("documents", "exact_groups", "similar_groups")
                 }
@@ -321,7 +340,11 @@ def _optional_number(value: Any) -> float | None:
 
 
 def _optional_int(value: Any) -> int | None:
-    return int(value) if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+    return (
+        int(value)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        else None
+    )
 
 
 def _safe_git_commit(value: Any) -> str | None:

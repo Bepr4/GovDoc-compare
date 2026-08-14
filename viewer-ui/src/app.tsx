@@ -341,7 +341,11 @@ function ViewerPage({ route }: { route: Route }) {
         <Metric label="峰值内存" value={formatBytes(overview.manifest.peak_rss_bytes)} />
         <div className="config-note">
           <span>Hamming ≤ {overview.manifest.config.hamming_threshold ?? "—"}</span>
-          <span>最短 {overview.manifest.config.min_similar_chars ?? "—"} 字</span>
+          <span>
+            最短 {overview.manifest.config.min_match_chars
+              ?? overview.manifest.config.min_similar_chars
+              ?? "—"} 字
+          </span>
         </div>
       </section>
 
@@ -548,7 +552,12 @@ function ExactView({
         groupId={detail.group_id}
         facts={[`${detail.char_length.toLocaleString()} 字`, `${detail.occurrences.length} 个位置`]}
       />
-      <TextPanel title="规范化后相同文本" text={detail.text} />
+      <TextPanel
+        title={occurrence?.unit_kind === "table_row"
+          ? "用于匹配的表格行提取文本"
+          : "规范化后相同文本"}
+        text={detail.text}
+      />
       <section className="occurrence-section">
         <h3>出现位置</h3>
         <OccurrenceTabs
@@ -689,7 +698,7 @@ function OccurrenceTabs({
           className={selected?.occurrence_id === item.occurrence_id ? "active" : ""}
           onClick={() => onSelect(item)}
         >
-          {documentLabel(item.document_id, documentLabels)} · block {item.block_index}
+          {occurrenceTabLabel(item, documentLabels)}
         </button>
       ))}
     </div>
@@ -705,6 +714,11 @@ function OccurrenceMeta({
 }) {
   return (
     <div className="occurrence-meta">
+      {occurrence.unit_kind === "table_row" && (
+        <strong className="table-origin-badge">
+          表格 · 已提取第 {(occurrence.source_unit_index ?? 0) + 1} 行用于匹配
+        </strong>
+      )}
       <span>来源：{documentLabel(occurrence.document_id, documentLabels)}</span>
       <span className="mono">{occurrence.block_id}</span>
       <span>
@@ -724,7 +738,8 @@ function ContextPanel({ runId, occurrence }: { runId: string; occurrence: Occurr
     let active = true;
     setContext(null);
     setError(null);
-    getContext(runId, occurrence.document_id, occurrence.block_index)
+    const targetBlockIndex = contextBlockIndex(occurrence);
+    getContext(runId, occurrence.document_id, targetBlockIndex)
       .then((result) => {
         if (active && version === requestVersion.current) setContext(result);
       })
@@ -742,7 +757,7 @@ function ContextPanel({ runId, occurrence }: { runId: string; occurrence: Occurr
       const result = await getContext(
         runId,
         occurrence.document_id,
-        occurrence.block_index,
+        contextBlockIndex(occurrence),
         blockIndex,
       );
       if (version === requestVersion.current) setContext(result);
@@ -758,19 +773,42 @@ function ContextPanel({ runId, occurrence }: { runId: string; occurrence: Occurr
 
   return (
     <div className="context-blocks">
-      {context.blocks.map((block) => (
-        <article className={`context-block ${block.is_target ? "target" : ""}`} key={block.occurrence_id}>
-          <span className="block-number">{block.block_index}</span>
-          <div>
+      {context.blocks.map((block) => {
+        const sourceLabel = block.block_kind
+          ? `${block.is_target ? "原始 Markdown" : "上下文原始块"} · ${formatBlockKind(block.block_kind)}`
+          : null;
+        const textAndExpansion = (
+          <>
             <p>{block.text}</p>
             {block.truncated && (
               <button className="text-button" onClick={() => expand(block.block_index)}>
                 展开完整 block
               </button>
             )}
-          </div>
-        </article>
-      ))}
+          </>
+        );
+        return (
+          <article
+            className={`context-block ${block.is_target ? "target" : ""} ${isTableBlock(block.block_kind) ? "table-source" : ""}`}
+            key={block.source_block_id ?? block.block_id ?? `${block.document_id}-${block.block_index}`}
+          >
+            <span className="block-number">{block.block_index}</span>
+            <div>
+              {isTableBlock(block.block_kind) ? (
+                <details className="table-source-details">
+                  <summary className="context-source-label">{sourceLabel}</summary>
+                  {textAndExpansion}
+                </details>
+              ) : (
+                <>
+                  {sourceLabel && <span className="context-source-label">{sourceLabel}</span>}
+                  {textAndExpansion}
+                </>
+              )}
+            </div>
+          </article>
+        );
+      })}
     </div>
   );
 }
@@ -913,6 +951,40 @@ function documentSources(
     .sort()
     .map((documentId) => documentLabel(documentId, documentLabels))
     .join("、");
+}
+
+function contextBlockIndex(occurrence: Occurrence): number {
+  return occurrence.source_block_index ?? occurrence.block_index;
+}
+
+function occurrenceTabLabel(
+  occurrence: Occurrence,
+  documentLabels: Record<string, string>,
+): string {
+  const source = documentLabel(occurrence.document_id, documentLabels);
+  if (occurrence.source_block_index === undefined) {
+    return `${source} · block ${occurrence.block_index}`;
+  }
+  const row = occurrence.unit_kind === "table_row"
+    ? ` · row ${(occurrence.source_unit_index ?? 0) + 1}`
+    : "";
+  return `${source} · source block ${occurrence.source_block_index}${row}`;
+}
+
+function isTableBlock(blockKind: string | undefined): boolean {
+  return blockKind === "html_table" || blockKind === "pipe_table";
+}
+
+function formatBlockKind(blockKind: string): string {
+  const labels: Record<string, string> = {
+    prose: "正文",
+    html_table: "HTML 表格",
+    pipe_table: "Markdown 管道表格",
+    layout_noise: "版式标签",
+    non_content: "非正文",
+    table_parse_failed: "未解析表格",
+  };
+  return labels[blockKind] ?? blockKind;
 }
 
 function formatDate(value: string | null): string {

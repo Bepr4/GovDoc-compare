@@ -1,4 +1,4 @@
-"""GovDoc compare research baseline."""
+"""GovDoc compare algorithm research package."""
 
 from govdoc_compare.config import CompareConfig
 from govdoc_compare.models import InputDocument, RunSummary

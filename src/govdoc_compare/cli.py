@@ -1,4 +1,4 @@
-"""Explicit local CLI for the compare research baseline."""
+"""Explicit local CLI for the compare research candidate."""
 
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--output", required=True, type=Path)
     run_parser.add_argument("--hamming-threshold", type=int, default=10)
-    run_parser.add_argument("--min-similar-chars", type=int, default=8)
     run_parser.add_argument("--timeout-seconds", type=float, default=300.0)
     return parser
 
@@ -50,7 +49,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         documents = [_parse_input(value) for value in args.input]
         config = CompareConfig(
             hamming_threshold=args.hamming_threshold,
-            min_similar_chars=args.min_similar_chars,
             timeout_seconds=args.timeout_seconds,
         )
         summary = run_compare(

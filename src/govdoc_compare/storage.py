@@ -17,7 +17,8 @@ from govdoc_compare.simhash import (
 )
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 VIEW_PREVIEW_CHARS = 200
 
 
@@ -36,14 +37,32 @@ CREATE TABLE strings (
     utf8_length INTEGER NOT NULL,
     sha256 TEXT NOT NULL
 );
+CREATE TABLE source_blocks (
+    source_block_id TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents(document_id),
+    source_block_index INTEGER NOT NULL,
+    block_kind TEXT NOT NULL CHECK(block_kind IN (
+        'prose', 'html_table', 'pipe_table', 'layout_noise',
+        'non_content', 'table_parse_failed'
+    )),
+    raw_markdown_string_id INTEGER NOT NULL REFERENCES strings(string_id),
+    source_start INTEGER NOT NULL,
+    source_end INTEGER NOT NULL,
+    UNIQUE(document_id, source_block_index),
+    CHECK(source_start < source_end)
+) WITHOUT ROWID;
 CREATE TABLE occurrences (
     occurrence_id INTEGER PRIMARY KEY,
     block_id TEXT NOT NULL UNIQUE,
     document_id TEXT NOT NULL REFERENCES documents(document_id),
     block_index INTEGER NOT NULL,
+    source_block_id TEXT NOT NULL REFERENCES source_blocks(source_block_id),
+    source_unit_index INTEGER NOT NULL,
+    unit_kind TEXT NOT NULL CHECK(unit_kind IN ('prose', 'table_row')),
     display_string_id INTEGER NOT NULL REFERENCES strings(string_id),
     canonical_string_id INTEGER NOT NULL REFERENCES strings(string_id),
-    UNIQUE(document_id, block_index)
+    UNIQUE(document_id, block_index),
+    UNIQUE(source_block_id, source_unit_index)
 );
 CREATE TABLE occurrence_spans (
     occurrence_id INTEGER NOT NULL REFERENCES occurrences(occurrence_id),
@@ -52,7 +71,7 @@ CREATE TABLE occurrence_spans (
     source_end INTEGER NOT NULL,
     PRIMARY KEY(occurrence_id, ordinal),
     CHECK(source_start < source_end)
-);
+) WITHOUT ROWID;
 CREATE TABLE exact_groups (
     group_id TEXT PRIMARY KEY,
     canonical_string_id INTEGER NOT NULL UNIQUE REFERENCES strings(string_id)
@@ -61,7 +80,7 @@ CREATE TABLE exact_group_occurrences (
     group_id TEXT NOT NULL REFERENCES exact_groups(group_id),
     occurrence_id INTEGER NOT NULL REFERENCES occurrences(occurrence_id),
     PRIMARY KEY(group_id, occurrence_id)
-);
+) WITHOUT ROWID;
 CREATE TABLE fingerprints (
     canonical_string_id INTEGER PRIMARY KEY REFERENCES strings(string_id),
     simhash64 BLOB NOT NULL CHECK(length(simhash64) = 8)
@@ -75,7 +94,7 @@ CREATE TABLE similar_group_members (
     canonical_string_id INTEGER NOT NULL REFERENCES strings(string_id),
     PRIMARY KEY(group_id, canonical_string_id),
     UNIQUE(canonical_string_id)
-);
+) WITHOUT ROWID;
 CREATE TABLE evidence_edges (
     edge_id INTEGER PRIMARY KEY,
     left_string_id INTEGER NOT NULL REFERENCES strings(string_id),
@@ -90,10 +109,9 @@ CREATE TABLE similar_group_evidence (
     group_id TEXT NOT NULL REFERENCES similar_groups(group_id),
     edge_id INTEGER NOT NULL REFERENCES evidence_edges(edge_id),
     PRIMARY KEY(group_id, edge_id)
-);
+) WITHOUT ROWID;
 CREATE INDEX occurrences_by_canonical ON occurrences(canonical_string_id, document_id);
 CREATE INDEX exact_occurrences_by_occurrence ON exact_group_occurrences(occurrence_id);
-CREATE INDEX similar_members_by_string ON similar_group_members(canonical_string_id);
 CREATE INDEX evidence_by_right ON evidence_edges(right_string_id, left_string_id);
 """
 
@@ -135,24 +153,58 @@ class ResultStorage:
         self._string_ids[text] = string_id
         return string_id
 
+    def insert_source_block(
+        self,
+        *,
+        source_block_id: str,
+        document_id: str,
+        source_block_index: int,
+        block_kind: str,
+        raw_markdown_string_id: int,
+        source_start: int,
+        source_end: int,
+    ) -> None:
+        self.connection.execute(
+            """INSERT INTO source_blocks(
+                source_block_id, document_id, source_block_index, block_kind,
+                raw_markdown_string_id, source_start, source_end
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                source_block_id,
+                document_id,
+                source_block_index,
+                block_kind,
+                raw_markdown_string_id,
+                source_start,
+                source_end,
+            ),
+        )
+
     def insert_occurrence(
         self,
         *,
         block_id: str,
         document_id: str,
         block_index: int,
+        source_block_id: str,
+        source_unit_index: int,
+        unit_kind: str,
         display_string_id: int,
         canonical_string_id: int,
         source_spans: Sequence[SourceSpan],
     ) -> int:
         cursor = self.connection.execute(
             """INSERT INTO occurrences(
-                block_id, document_id, block_index, display_string_id, canonical_string_id
-            ) VALUES (?, ?, ?, ?, ?)""",
+                block_id, document_id, block_index, source_block_id,
+                source_unit_index, unit_kind, display_string_id, canonical_string_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 block_id,
                 document_id,
                 block_index,
+                source_block_id,
+                source_unit_index,
+                unit_kind,
                 display_string_id,
                 canonical_string_id,
             ),
@@ -240,11 +292,37 @@ class ResultStorage:
         ):
             raise ResultInvariantError("string metadata is invalid")
 
+        invalid_source_blocks = self.connection.execute(
+            """SELECT COUNT(*) FROM source_blocks sb
+            JOIN documents d ON d.document_id = sb.document_id
+            JOIN strings raw ON raw.string_id = sb.raw_markdown_string_id
+            WHERE sb.source_start < 0 OR sb.source_end > d.codepoint_count
+               OR raw.char_length != sb.source_end - sb.source_start
+               OR EXISTS (
+                    SELECT 1 FROM source_blocks previous
+                    WHERE previous.document_id = sb.document_id
+                      AND previous.source_block_index = sb.source_block_index - 1
+                      AND previous.source_end > sb.source_start
+               )"""
+        ).fetchone()[0]
+        malformed_source_sequences = self.connection.execute(
+            """SELECT COUNT(*) FROM (
+                SELECT document_id, COUNT(*) AS block_count,
+                       MIN(source_block_index) AS first_index,
+                       MAX(source_block_index) AS last_index
+                FROM source_blocks GROUP BY document_id
+            ) blocks
+            WHERE blocks.first_index != 0
+               OR blocks.last_index != blocks.block_count - 1"""
+        ).fetchone()[0]
+        if invalid_source_blocks or malformed_source_sequences:
+            raise ResultInvariantError("source block is invalid")
+
         invalid_spans = self.connection.execute(
             """SELECT COUNT(*) FROM occurrence_spans sp
             JOIN occurrences o ON o.occurrence_id = sp.occurrence_id
-            JOIN documents d ON d.document_id = o.document_id
-            WHERE sp.source_start < 0 OR sp.source_end > d.codepoint_count
+            JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
+            WHERE sp.source_start < sb.source_start OR sp.source_end > sb.source_end
                OR EXISTS (
                     SELECT 1 FROM occurrence_spans previous
                     WHERE previous.occurrence_id = sp.occurrence_id
@@ -271,6 +349,38 @@ class ResultStorage:
         ).fetchone()[0]
         if invalid_spans or malformed_span_sequences:
             raise ResultInvariantError("source span is invalid")
+
+        invalid_occurrence_sources = self.connection.execute(
+            """SELECT COUNT(*) FROM occurrences o
+            JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
+            JOIN strings canonical ON canonical.string_id = o.canonical_string_id
+            WHERE o.document_id != sb.document_id
+               OR o.source_unit_index < 0
+               OR canonical.char_length < 8
+               OR (o.unit_kind = 'prose' AND (
+                    sb.block_kind != 'prose' OR o.source_unit_index != 0
+               ))
+               OR (o.unit_kind = 'table_row'
+                   AND sb.block_kind NOT IN ('html_table', 'pipe_table'))
+               OR (o.unit_kind = 'table_row' AND (
+                    lower(canonical.text) LIKE '%<table%'
+                    OR lower(canonical.text) LIKE '%<tr%'
+                    OR lower(canonical.text) LIKE '%<td%'
+                    OR lower(canonical.text) LIKE '%<th%'
+               ))"""
+        ).fetchone()[0]
+        malformed_occurrence_sequences = self.connection.execute(
+            """SELECT COUNT(*) FROM (
+                SELECT document_id, COUNT(*) AS block_count,
+                       MIN(block_index) AS first_index,
+                       MAX(block_index) AS last_index
+                FROM occurrences GROUP BY document_id
+            ) blocks
+            WHERE blocks.first_index != 0
+               OR blocks.last_index != blocks.block_count - 1"""
+        ).fetchone()[0]
+        if invalid_occurrence_sources or malformed_occurrence_sequences:
+            raise ResultInvariantError("occurrence source relation is invalid")
 
         unrelated_exact_occurrences = self.connection.execute(
             """SELECT COUNT(*) FROM exact_group_occurrences ego
@@ -475,6 +585,7 @@ class ResultReader:
         tables = [
             "documents",
             "strings",
+            "source_blocks",
             "occurrences",
             "exact_groups",
             "similar_groups",
@@ -569,9 +680,12 @@ class ResultReader:
             if row is None:
                 raise KeyError(group_id)
             occurrences = self.connection.execute(
-                """SELECT o.occurrence_id, o.document_id, o.block_index
+                """SELECT o.occurrence_id, o.document_id, o.block_index,
+                          o.source_block_id, sb.source_block_index,
+                          o.source_unit_index, o.unit_kind, sb.block_kind
                 FROM exact_group_occurrences ego
                 JOIN occurrences o ON o.occurrence_id = ego.occurrence_id
+                JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
                 WHERE ego.group_id = ? ORDER BY o.document_id, o.block_index""",
                 (group_id,),
             ).fetchall()
@@ -604,9 +718,12 @@ class ResultReader:
             ).fetchall()
             occurrences = self.connection.execute(
                 """SELECT o.occurrence_id, o.document_id, o.block_index,
-                          o.canonical_string_id
+                          o.canonical_string_id, o.source_block_id,
+                          sb.source_block_index, o.source_unit_index,
+                          o.unit_kind, sb.block_kind
                 FROM similar_group_members m
                 JOIN occurrences o ON o.canonical_string_id = m.canonical_string_id
+                JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
                 WHERE m.group_id = ?
                 ORDER BY o.document_id, o.block_index, o.occurrence_id""",
                 (group_id,),
