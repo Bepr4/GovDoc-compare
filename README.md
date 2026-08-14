@@ -19,7 +19,10 @@
 - `research-wiki/design/0004-legacy-compatible-baseline.md` 已批准并落实旧语义兼容的优化研究基线；
 - 已实现旧 Markdown 分块与位置映射、exact、兼容 SimHash、精确召回 MIH、代表中心分组、SQLite 单一事实源、
   有界分页、预算熔断、CLI 和 benchmark；
-- 57 个常规测试与 8 个真实测试通过；七个真实用例各 3 轮 benchmark 全部满足当前工程预算，详见
+- 已实现本地只读结果查看器，可按日期、测试序号和版本选择运行，浏览 exact/similar 组、代表证据和文档上下文；
+  可选真实测试集根目录后，以摘要精确匹配并显示输入 Markdown 文件名；前端不接触文件系统，查看器不写回结果，
+  也不承担人工标注或产品前端职责；
+- 71 个常规测试与 8 个真实测试通过；七个真实用例各 3 轮 benchmark 全部满足当前工程预算，详见
   `research-wiki/reference/legacy-baseline-benchmark-2026-08-13.md`。
 
 旧语义基线的**工程验收已完成**。文本关系质量、OCR 分层效果和律师复核价值尚未标注，不能据此宣称
@@ -56,6 +59,7 @@ GovDoc-compare/
 ├── pyproject.toml      # Python 包和测试配置
 ├── .claude/tools/      # 轻量静态检查
 ├── src/govdoc_compare/ # 已批准的研究基线实现
+├── viewer-ui/          # 本地只读结果查看器前端
 ├── tests/              # 合成、契约和外部真实用例测试
 ├── research/           # benchmark 与安全结果检查脚本
 └── research-wiki/
@@ -79,10 +83,12 @@ conda run -n GovDoc-SaaS python <script>
 ```bash
 conda run -n GovDoc-SaaS python .claude/tools/check_agent_docs_consistent.py .
 conda run -n GovDoc-SaaS python -m pytest -q
+cd viewer-ui && npm ci && npm run test && npm run build
 ```
 
 实际运行、结果检查和真实 benchmark 步骤见
-`research-wiki/guides/run-legacy-compatible-baseline.md`。
+`research-wiki/guides/run-legacy-compatible-baseline.md`；浏览结果见
+`research-wiki/guides/use-local-result-viewer.md`。
 
 ## 研究纪律
 

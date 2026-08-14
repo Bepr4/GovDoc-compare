@@ -19,6 +19,13 @@ tests/outputs/
 *.jsonl.gz
 *.parquet
 
+# 本地结果查看器
+viewer-ui/node_modules/
+viewer-ui/dist/
+viewer-ui/*.tsbuildinfo
+viewer-ui/vite.config.js
+viewer-ui/vite.config.d.ts
+
 # 测试集软链或拷贝一律忽略
 gov_test_data/
 
@@ -26,6 +33,10 @@ gov_test_data/
 *.json
 !research/**/*.json
 !experiments/**/*.json
+!viewer-ui/package.json
+!viewer-ui/package-lock.json
+!viewer-ui/tsconfig.json
+!viewer-ui/tsconfig.*.json
 *.docx
 *.pdf
 
