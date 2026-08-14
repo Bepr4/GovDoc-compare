@@ -17,8 +17,8 @@ from govdoc_compare.simhash import (
 )
 
 
-SCHEMA_VERSION = 2
-SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+SCHEMA_VERSION = 3
+SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
 VIEW_PREVIEW_CHARS = 200
 
 
@@ -35,14 +35,14 @@ CREATE TABLE strings (
     text TEXT NOT NULL UNIQUE,
     char_length INTEGER NOT NULL,
     utf8_length INTEGER NOT NULL,
-    sha256 TEXT NOT NULL
+    sha256 BLOB NOT NULL CHECK(length(sha256) = 32)
 );
 CREATE TABLE source_blocks (
     source_block_id TEXT PRIMARY KEY,
     document_id TEXT NOT NULL REFERENCES documents(document_id),
     source_block_index INTEGER NOT NULL,
     block_kind TEXT NOT NULL CHECK(block_kind IN (
-        'prose', 'html_table', 'pipe_table', 'layout_noise',
+        'prose', 'html_table', 'html_table_recovered', 'pipe_table', 'layout_noise',
         'non_content', 'table_parse_failed'
     )),
     raw_markdown_string_id INTEGER NOT NULL REFERENCES strings(string_id),
@@ -147,7 +147,7 @@ class ResultStorage:
             return known
         cursor = self.connection.execute(
             "INSERT INTO strings(text, char_length, utf8_length, sha256) VALUES (?, ?, ?, ?)",
-            (text, len(text), len(text.encode("utf-8")), sha256),
+            (text, len(text), len(text.encode("utf-8")), bytes.fromhex(sha256)),
         )
         string_id = int(cursor.lastrowid)
         self._string_ids[text] = string_id
@@ -287,7 +287,7 @@ class ResultStorage:
         if any(
             int(char_length) != len(text)
             or int(utf8_length) != len(text.encode("utf-8"))
-            or str(sha256) != hashlib.sha256(text.encode("utf-8")).hexdigest()
+            or bytes(sha256) != hashlib.sha256(text.encode("utf-8")).digest()
             for text, char_length, utf8_length, sha256 in string_rows
         ):
             raise ResultInvariantError("string metadata is invalid")
@@ -361,7 +361,9 @@ class ResultStorage:
                     sb.block_kind != 'prose' OR o.source_unit_index != 0
                ))
                OR (o.unit_kind = 'table_row'
-                   AND sb.block_kind NOT IN ('html_table', 'pipe_table'))
+                   AND sb.block_kind NOT IN (
+                       'html_table', 'html_table_recovered', 'pipe_table'
+                   ))
                OR (o.unit_kind = 'table_row' AND (
                     lower(canonical.text) LIKE '%<table%'
                     OR lower(canonical.text) LIKE '%<tr%'

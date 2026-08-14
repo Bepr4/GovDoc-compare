@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 
-TEXT_PARSER_VERSION = "structured-markdown-v1"
+TEXT_PARSER_VERSION = "structured-markdown-v2"
 NORMALIZER_VERSION = "legacy-whitespace-v1"
 SIMHASH_VERSION = "char-bigram-md5le64-v1"
 MIH_VERSION = "mih-4x16-v1"

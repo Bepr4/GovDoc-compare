@@ -34,6 +34,7 @@ def test_html_table_is_one_source_block_and_rows_use_visible_content() -> None:
     assert result.layout_noise_blocks == 1
     assert result.short_prose_blocks == 1
     assert result.short_table_rows == 1
+    assert result.html_table_recovered_blocks == 0
     for unit in result.match_units:
         assert all(source[span.start : span.end] for span in unit.source_spans)
 
@@ -70,17 +71,74 @@ def test_pipe_table_uses_row_content_and_retains_original_markdown() -> None:
     assert all(unit.unit_kind == "table_row" for unit in result.match_units)
 
 
-def test_malformed_html_table_is_context_only_without_raw_fallback() -> None:
-    source = "前文内容足够匹配\n\n<table><tr><td>未闭合表格"
+def test_empty_html_row_is_skipped_without_rejecting_the_table() -> None:
+    source = (
+        "<table><tr>   </tr>"
+        "<tr><td>有效表格内容足够匹配</td></tr></table>"
+    )
 
     result = parse_structured_blocks(source)
 
-    assert [block.block_kind for block in result.source_blocks] == [
-        "prose",
-        "table_parse_failed",
+    assert result.source_blocks[0].block_kind == "html_table"
+    assert [unit.display_text for unit in result.match_units] == [
+        "有效表格内容足够匹配"
     ]
-    assert [unit.display_text for unit in result.match_units] == ["前文内容足够匹配"]
+    assert result.skipped_empty_table_rows == 1
+    assert result.table_parse_failed_blocks == 0
+
+
+def test_missing_cell_and_row_end_tags_are_recovered_at_explicit_boundaries() -> None:
+    source = (
+        "<table><tr><td>第一列内容足够<td>第二列内容足够"
+        "<tr><td>下一行完整内容足够</td></tr></table>"
+    )
+
+    result = parse_structured_blocks(source)
+
+    assert result.source_blocks[0].block_kind == "html_table_recovered"
+    assert [unit.display_text for unit in result.match_units] == [
+        "第一列内容足够 第二列内容足够",
+        "下一行完整内容足够",
+    ]
+    assert result.html_table_recovered_blocks == 1
+    assert result.implicitly_closed_table_rows == 1
+    first_span = result.match_units[0].source_spans[0]
+    assert (
+        source[first_span.start : first_span.end]
+        == "<tr><td>第一列内容足够<td>第二列内容足够"
+    )
+    assert all(
+        source[unit.source_spans[0].start : unit.source_spans[0].end]
+        for unit in result.match_units
+    )
+
+
+def test_html_without_explicit_row_boundary_remains_context_only() -> None:
+    source = "<table><td>无法确定属于哪一行的内容</td></table>"
+
+    result = parse_structured_blocks(source)
+
+    assert result.source_blocks[0].block_kind == "table_parse_failed"
+    assert result.match_units == ()
     assert result.table_parse_failed_blocks == 1
+    assert result.unrecoverable_table_rows == 1
+
+
+def test_ambiguous_fragment_does_not_discard_recoverable_rows() -> None:
+    source = (
+        "<table><td>没有显式行起点的内容</td>"
+        "<tr><td>仍可确定归属的完整行内容</td></tr>"
+    )
+
+    result = parse_structured_blocks(source)
+
+    assert result.source_blocks[0].block_kind == "html_table_recovered"
+    assert [unit.display_text for unit in result.match_units] == [
+        "仍可确定归属的完整行内容"
+    ]
+    assert result.table_parse_failed_blocks == 0
+    assert result.html_table_recovered_blocks == 1
+    assert result.unrecoverable_table_rows == 1
 
 
 def test_malformed_html_table_does_not_swallow_the_next_table() -> None:
@@ -91,13 +149,17 @@ def test_malformed_html_table_does_not_swallow_the_next_table() -> None:
     result = parse_structured_blocks(source)
 
     assert [block.block_kind for block in result.source_blocks] == [
-        "table_parse_failed",
+        "html_table_recovered",
         "html_table",
     ]
     assert result.source_blocks[0].raw_markdown == malformed
     assert result.source_blocks[1].raw_markdown == valid
-    assert [unit.display_text for unit in result.match_units] == ["下一张有效表格内容"]
-    assert result.table_parse_failed_blocks == 1
+    assert [unit.display_text for unit in result.match_units] == [
+        "未闭合表格内容足够",
+        "下一张有效表格内容",
+    ]
+    assert result.table_parse_failed_blocks == 0
+    assert result.html_table_recovered_blocks == 1
     assert result.html_table_blocks == 1
 
 

@@ -116,7 +116,7 @@ def create_completed_run(results_root: Path, run_id: str = "sample-run") -> Path
     storage.checkpoint_and_close()
 
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "case_id": "synthetic-viewer",
         "status": "completed",
         "started_at": "2026-08-13T10:00:00+00:00",
@@ -135,12 +135,12 @@ def create_completed_run(results_root: Path, run_id: str = "sample-run") -> Path
         "sizes": {"result_bytes": (run_dir / "result.sqlite3").stat().st_size},
         "config": {"hamming_threshold": 10, "min_match_chars": 8},
         "algorithms": {
-            "text_parser": "structured-markdown-v1",
+            "text_parser": "structured-markdown-v2",
             "normalizer": "legacy-whitespace-v1",
             "simhash": "char-bigram-md5le64-v1",
             "mih": "mih-4x16-v1",
             "grouping": "maximal-matching-star-v1",
-            "result_schema": 2,
+            "result_schema": 3,
         },
         "documents": [
             {"document_id": "d0001", "sha256": "secret-document-digest"},

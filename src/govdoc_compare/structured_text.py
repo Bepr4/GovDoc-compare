@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 import html
 import re
 
@@ -20,14 +21,35 @@ _BLOCK_SEPARATOR_RE = re.compile(
 )
 _HTML_TABLE_START_RE = re.compile(r"<table\b[^>]*>", re.IGNORECASE)
 _HTML_TABLE_END_RE = re.compile(r"</table\s*>", re.IGNORECASE)
-_HTML_ROW_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr\s*>", re.IGNORECASE | re.DOTALL)
-_HTML_ROW_START_RE = re.compile(r"<tr\b", re.IGNORECASE)
-_HTML_CELL_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]\s*>", re.IGNORECASE | re.DOTALL)
-_HTML_CELL_START_RE = re.compile(r"<t[dh]\b", re.IGNORECASE)
+_HTML_STRUCTURE_TAG_RE = re.compile(
+    r"<\s*(?P<closing>/)?\s*(?P<name>table|tr|td|th)\b[^>]*>",
+    re.IGNORECASE | re.DOTALL,
+)
 _HTML_TAG_RE = re.compile(r"<[^>]+>", re.DOTALL)
 _PIPE_SEPARATOR_RE = re.compile(r"\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?")
 _PAGE_LABEL_RE = re.compile(r"第\s*\d+\s*页\s*共\s*\d+\s*页")
 _LINE_BREAK_CHARS = "\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+
+
+@dataclass
+class _OpenHtmlRow:
+    source_unit_index: int
+    source_start: int
+    content_start: int
+    cells: list[str] = field(default_factory=list)
+    active_cell_start: int | None = None
+    active_cell_name: str | None = None
+    had_explicit_cell: bool = False
+    used_implicit_close: bool = False
+
+
+@dataclass(frozen=True)
+class _HtmlTableRows:
+    rows: list[tuple[int, str, str, tuple[SourceSpan, ...]]]
+    recovered: bool
+    implicitly_closed_rows: int
+    skipped_empty_rows: int
+    unrecoverable_rows: int
 
 
 def parse_structured_blocks(
@@ -45,7 +67,11 @@ def parse_structured_blocks(
     non_content_blocks = 0
     table_parse_failed_blocks = 0
     html_table_blocks = 0
+    html_table_recovered_blocks = 0
     pipe_table_blocks = 0
+    implicitly_closed_table_rows = 0
+    skipped_empty_table_rows = 0
+    unrecoverable_table_rows = 0
     max_source_block_codepoints = 0
 
     for start, end, detected_kind in _iter_source_regions(source):
@@ -59,16 +85,27 @@ def parse_structured_blocks(
         block_units: list[tuple[int, str, str, tuple[SourceSpan, ...]]] = []
         block_kind = detected_kind
 
-        if detected_kind == "table_parse_failed":
-            table_parse_failed_blocks += 1
-        elif detected_kind == "html_table":
-            rows = _parse_html_table_rows(raw_markdown, start)
-            if rows is None:
+        if detected_kind in {"html_table", "html_table_recovery_candidate"}:
+            parsed_table = _parse_html_table_rows(
+                raw_markdown,
+                start,
+                missing_table_end=detected_kind == "html_table_recovery_candidate",
+            )
+            implicitly_closed_table_rows += parsed_table.implicitly_closed_rows
+            skipped_empty_table_rows += parsed_table.skipped_empty_rows
+            unrecoverable_table_rows += parsed_table.unrecoverable_rows
+            if not parsed_table.rows and (
+                parsed_table.recovered or parsed_table.unrecoverable_rows
+            ):
                 block_kind = "table_parse_failed"
                 table_parse_failed_blocks += 1
+            elif parsed_table.recovered or parsed_table.unrecoverable_rows:
+                block_kind = "html_table_recovered"
+                html_table_recovered_blocks += 1
+                block_units = parsed_table.rows
             else:
                 html_table_blocks += 1
-                block_units = rows
+                block_units = parsed_table.rows
         elif detected_kind == "pipe_table":
             rows = _parse_pipe_table_rows(raw_markdown, start)
             if rows is None:
@@ -132,7 +169,11 @@ def parse_structured_blocks(
         non_content_blocks=non_content_blocks,
         table_parse_failed_blocks=table_parse_failed_blocks,
         html_table_blocks=html_table_blocks,
+        html_table_recovered_blocks=html_table_recovered_blocks,
         pipe_table_blocks=pipe_table_blocks,
+        implicitly_closed_table_rows=implicitly_closed_table_rows,
+        skipped_empty_table_rows=skipped_empty_table_rows,
+        unrecoverable_table_rows=unrecoverable_table_rows,
         max_source_block_codepoints=max_source_block_codepoints,
     )
 
@@ -154,10 +195,14 @@ def _iter_source_regions(source: str) -> Iterator[tuple[int, int, str]]:
             cursor = table_end.end()
             continue
         if next_table_start is not None:
-            yield table_start.start(), next_table_start.start(), "table_parse_failed"
+            yield (
+                table_start.start(),
+                next_table_start.start(),
+                "html_table_recovery_candidate",
+            )
             cursor = next_table_start.start()
             continue
-        yield table_start.start(), len(source), "table_parse_failed"
+        yield table_start.start(), len(source), "html_table_recovery_candidate"
         return
 
 
@@ -208,42 +253,139 @@ def _parse_prose(
 
 
 def _parse_html_table_rows(
-    raw: str, base_offset: int
-) -> list[tuple[int, str, str, tuple[SourceSpan, ...]]] | None:
-    row_matches = list(_HTML_ROW_RE.finditer(raw))
-    if not row_matches or len(row_matches) != len(_HTML_ROW_START_RE.findall(raw)):
-        return None
+    raw: str,
+    base_offset: int,
+    *,
+    missing_table_end: bool = False,
+) -> _HtmlTableRows:
+    """Extract rows while repairing only boundaries established by explicit tags."""
+
     rows: list[tuple[int, str, str, tuple[SourceSpan, ...]]] = []
-    for row_index, row_match in enumerate(row_matches):
-        row_content = row_match.group(1)
-        cell_matches = list(_HTML_CELL_RE.finditer(row_content))
-        if not cell_matches or len(cell_matches) != len(
-            _HTML_CELL_START_RE.findall(row_content)
-        ):
-            return None
-        cells: list[str] = []
-        for cell_match in cell_matches:
-            fragment = cell_match.group(1)
-            visible = _clean_html_fragment(fragment)
-            if not visible:
-                continue
-            cells.append(visible)
-        display_text = normalize_text(" ".join(cells))
+    current: _OpenHtmlRow | None = None
+    next_row_index = 0
+    recovered = missing_table_end
+    implicitly_closed_rows = 0
+    skipped_empty_rows = 0
+    unrecoverable_rows = 0
+    orphan_cell_region = False
+
+    def finish_cell(boundary: int, *, implicit: bool) -> None:
+        nonlocal current
+        if current is None or current.active_cell_start is None:
+            return
+        visible = _clean_html_fragment(raw[current.active_cell_start : boundary])
+        if visible:
+            current.cells.append(visible)
+        current.active_cell_start = None
+        current.active_cell_name = None
+        if implicit:
+            current.used_implicit_close = True
+
+    def finish_row(
+        *,
+        content_end: int,
+        source_end: int,
+        implicit: bool,
+    ) -> None:
+        nonlocal current, recovered, implicitly_closed_rows
+        nonlocal skipped_empty_rows, unrecoverable_rows
+        if current is None:
+            return
+        if current.active_cell_start is not None:
+            finish_cell(content_end, implicit=True)
+        if implicit:
+            current.used_implicit_close = True
+        if current.used_implicit_close:
+            recovered = True
+        display_text = normalize_text(" ".join(current.cells))
         if display_text:
             rows.append(
                 (
-                    row_index,
+                    current.source_unit_index,
                     display_text,
                     "table_row",
                     (
                         SourceSpan(
-                            base_offset + row_match.start(),
-                            base_offset + row_match.end(),
+                            base_offset + current.source_start,
+                            base_offset + source_end,
                         ),
                     ),
                 )
             )
-    return rows
+            if current.used_implicit_close:
+                implicitly_closed_rows += 1
+        elif current.had_explicit_cell or not _clean_html_fragment(
+            raw[current.content_start : content_end]
+        ):
+            skipped_empty_rows += 1
+        else:
+            recovered = True
+            unrecoverable_rows += 1
+        current = None
+
+    first_table_start_seen = False
+    for tag in _HTML_STRUCTURE_TAG_RE.finditer(raw):
+        name = tag.group("name").lower()
+        closing = tag.group("closing") is not None
+        if name == "table":
+            if not closing and not first_table_start_seen:
+                first_table_start_seen = True
+                continue
+            if closing:
+                finish_row(
+                    content_end=tag.start(),
+                    source_end=tag.start(),
+                    implicit=True,
+                )
+                break
+            continue
+        if name == "tr":
+            if closing:
+                finish_row(
+                    content_end=tag.start(),
+                    source_end=tag.end(),
+                    implicit=False,
+                )
+            else:
+                finish_row(
+                    content_end=tag.start(),
+                    source_end=tag.start(),
+                    implicit=True,
+                )
+                current = _OpenHtmlRow(
+                    source_unit_index=next_row_index,
+                    source_start=tag.start(),
+                    content_start=tag.end(),
+                )
+                next_row_index += 1
+            continue
+        if current is None:
+            if not closing:
+                orphan_cell_region = True
+            continue
+        if closing:
+            if current.active_cell_start is not None:
+                mismatched = current.active_cell_name != name
+                finish_cell(tag.start(), implicit=mismatched)
+            continue
+        current.had_explicit_cell = True
+        if current.active_cell_start is not None:
+            finish_cell(tag.start(), implicit=True)
+        current.active_cell_start = tag.end()
+        current.active_cell_name = name
+
+    if current is not None:
+        finish_row(content_end=len(raw), source_end=len(raw), implicit=True)
+    if orphan_cell_region:
+        recovered = True
+        unrecoverable_rows += 1
+    return _HtmlTableRows(
+        rows=rows,
+        recovered=recovered,
+        implicitly_closed_rows=implicitly_closed_rows,
+        skipped_empty_rows=skipped_empty_rows,
+        unrecoverable_rows=unrecoverable_rows,
+    )
 
 
 def _clean_html_fragment(fragment: str) -> str:

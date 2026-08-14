@@ -78,7 +78,11 @@ class StructuredParseResult:
     non_content_blocks: int
     table_parse_failed_blocks: int
     html_table_blocks: int
+    html_table_recovered_blocks: int
     pipe_table_blocks: int
+    implicitly_closed_table_rows: int
+    skipped_empty_table_rows: int
+    unrecoverable_table_rows: int
     max_source_block_codepoints: int
 
 

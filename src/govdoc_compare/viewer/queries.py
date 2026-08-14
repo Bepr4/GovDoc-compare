@@ -1,4 +1,4 @@
-"""Direct read queries for the two explicitly supported result schemas."""
+"""Direct read queries for the explicitly supported result schemas."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ _CONTEXT_PREVIEW_CHARS = 4_000
 
 
 class ViewerQueries:
-    """Read a completed schema-v1 or schema-v2 result without writing it."""
+    """Read a completed supported result without writing it."""
 
     def __init__(self, database_path: Path) -> None:
         if database_path.is_symlink() or not database_path.is_file():
@@ -47,7 +47,7 @@ class ViewerQueries:
             "similar_groups",
             "evidence_edges",
         ]
-        if self.schema_version == 2:
+        if self.schema_version >= 2:
             tables.insert(2, "source_blocks")
         return {
             table: int(
@@ -123,7 +123,7 @@ class ViewerQueries:
         end = block_index + radius
         if expanded_block is not None and not start <= expanded_block <= end:
             raise ViewerQueryError("expanded block is outside context")
-        if self.schema_version == 2:
+        if self.schema_version >= 2:
             return self._fetch_v2_context(
                 document_id,
                 block_index,

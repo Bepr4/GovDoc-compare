@@ -716,7 +716,10 @@ function OccurrenceMeta({
     <div className="occurrence-meta">
       {occurrence.unit_kind === "table_row" && (
         <strong className="table-origin-badge">
-          表格 · 已提取第 {(occurrence.source_unit_index ?? 0) + 1} 行用于匹配
+          {occurrence.block_kind === "html_table_recovered"
+            ? "表格 · 修复后提取"
+            : "表格"}
+          {` · 已提取第 ${(occurrence.source_unit_index ?? 0) + 1} 行用于匹配`}
         </strong>
       )}
       <span>来源：{documentLabel(occurrence.document_id, documentLabels)}</span>
@@ -972,13 +975,16 @@ function occurrenceTabLabel(
 }
 
 function isTableBlock(blockKind: string | undefined): boolean {
-  return blockKind === "html_table" || blockKind === "pipe_table";
+  return blockKind === "html_table"
+    || blockKind === "html_table_recovered"
+    || blockKind === "pipe_table";
 }
 
 function formatBlockKind(blockKind: string): string {
   const labels: Record<string, string> = {
     prose: "正文",
     html_table: "HTML 表格",
+    html_table_recovered: "HTML 表格 · 修复后提取",
     pipe_table: "Markdown 管道表格",
     layout_noise: "版式标签",
     non_content: "非正文",

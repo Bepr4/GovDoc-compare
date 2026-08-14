@@ -7,8 +7,8 @@
 匹配。当前研究候选在进入 exact 和 similar 之前先区分原始 source block 与实际 match unit，解决这三类
 已观察到的结构噪声。
 
-本文描述已经实现的研究机制，不是 GovDoc-SaaS 的产品契约。批准依据见 `../design/0007-structure-aware-matching.md`
-和 `../design/0008-result-budget-seven-times.md`。
+本文描述已经实现的研究机制，不是 GovDoc-SaaS 的产品契约。批准依据见 `../design/0007-structure-aware-matching.md`、
+`../design/0008-result-budget-seven-times.md` 和 `../design/0009-partial-html-table-recovery.md`。
 
 ## 1. 数据流
 
@@ -22,10 +22,10 @@ flowchart LR
     E --> G[兼容 SimHash 与 MIH]
     G --> H[完整汉明距离验真]
     H --> I[代表中心分组]
-    C --> J[schema v2 SQLite]
+    C --> J[schema v3 SQLite]
     F --> J
     I --> J
-    J --> K[v1/v2 只读查看器]
+    J --> K[v1/v2/v3 只读查看器]
 ```
 
 输入始终只读。敏感结果只写入被 Git 忽略的 `experiments/`；成功结果原子发布，失败结果清除数据库和临时
@@ -34,12 +34,14 @@ flowchart LR
 ## 2. source block 和 match unit
 
 普通 Markdown 仍按空行形成 source block。完整 HTML `<table>...</table>` 即使内部有空行也形成一个块；
-Markdown 管道表格按连续表格区域识别。真实转换结果可能缺失闭合标签，因此相邻 `<table>` 也作为恢复边界：
-当前坏表记为 `table_parse_failed` 且不匹配，下一张表继续解析，不能让一个坏表吞掉文档余下部分。
+Markdown 管道表格按连续表格区域识别。真实转换结果可能缺失闭合标签，因此下一个 `<tr>`、`td/th`、
+`</table>`、相邻 `<table>` 或文档结尾可以结束已经有显式起点但没有闭合标签的当前结构。这个恢复只确定边界，
+不把补出的标签送入匹配，也不跨入下一行或下一张表。
 
-普通正文一个 source block 最多产生一个 prose match unit。表格逐行读取单元格，去除标签、属性和空单元格，
-解码 HTML entity，按原顺序用单个空格连接可见内容；每个达到门槛的行产生一个 table-row match unit。
-解析失败表格、空表格和纯结构块只保留原始上下文，不回退为原始 HTML SimHash。
+普通正文一个 source block 最多产生一个 prose match unit。表格逐行读取显式 `td/th` 单元格，去除标签、属性
+和空单元格，解码 HTML entity，按原顺序用单个空格连接可见内容；每个达到门槛的行产生一个 table-row
+match unit。纯空白行直接跳过。缺失闭合标签但边界可确定的表格记为 `html_table_recovered`；没有显式行或
+单元格起点、无法确定内容归属的部分才不匹配。任何失败都不回退为原始 HTML SimHash。
 
 每个表格行保存父 source block、0-based 原始行序号和覆盖整行的原文 span。完整原始表格只保存一次，查看器
 可以同时显示提取后的匹配文本和转义后的原始 Markdown。
@@ -64,13 +66,15 @@ source block 出现在上下文中。规则锚定完整块，不会因为正文�
 完整通过边临时写入 SQLite。分组继续使用确定性代表中心 star partition，永久结果只保留每个非代表成员到
 代表的直接证据。结构候选没有改变 SimHash、MIH、阈值或分组定义，变化只来自进入匹配前的文本粒度和过滤。
 
-## 5. schema v2 与查看器
+## 5. schema v3 与查看器
 
-schema v2 新增 `source_blocks`，occurrence 增加父 source block、source unit 序号和 `prose/table_row` 类型。
-`block_index` 表示 match unit 顺序，`source_block_index` 表示原始上下文顺序；页码、短句和失败表格只有后者。
+schema v2 已新增 `source_blocks`，occurrence 保存父 source block、source unit 序号和 `prose/table_row` 类型。
+schema v3 保持这些关系，只增加 `html_table_recovered` source block 类型，并把 strings SHA-256 从 64 字符
+十六进制压缩为等价的 32 字节 BLOB。历史结果不迁移。
 
-查看器显式支持历史 v1 和当前 v2。v2 表格 occurrence 显示“表格 · 已提取第 N 行用于匹配”，上方文本是
-参与匹配的提取内容，上下文是原始 Markdown 纯文本。React 不把客户 HTML 插入 DOM 执行。未知 schema 仍拒绝。
+查看器显式支持 v1、v2 和 v3。普通表格 occurrence 显示“表格 · 已提取第 N 行用于匹配”，恢复表格显示
+“表格 · 修复后提取”；上方文本是参与匹配的提取内容，上下文是原始 Markdown 纯文本。React 不把客户 HTML
+插入 DOM 执行。未知 schema 仍拒绝。
 
 ## 6. 工程边界
 
@@ -79,4 +83,5 @@ schema v2 新增 `source_blocks`，occurrence 增加父 source block、source un
 
 七个真实用例各一次均在 300 秒、4 GiB、结果和分页预算内完成。单轮运行只能证明当前数据上的规则与工程
 包络，不构成稳定性能分布，更不证明剩余匹配具有律师复核价值。当前未做业务 precision/recall 标注，也未
-决定 GovDoc-SaaS 的接口、权限、任务调度或默认算法。
+决定 GovDoc-SaaS 的接口、权限、任务调度或默认算法。局部恢复的实测数据见
+`../reference/partial-html-table-recovery-benchmark-2026-08-14.md`。

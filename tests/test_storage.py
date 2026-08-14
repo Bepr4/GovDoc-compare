@@ -116,10 +116,13 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
 
     connection = sqlite3.connect(database)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone() == (2,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
         assert connection.execute(
             "SELECT MIN(length(simhash64)), MAX(length(simhash64)) FROM fingerprints"
         ).fetchone() == (8, 8)
+        assert connection.execute(
+            "SELECT MIN(length(sha256)), MAX(length(sha256)) FROM strings"
+        ).fetchone() == (32, 32)
     finally:
         connection.close()
 

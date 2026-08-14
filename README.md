@@ -19,16 +19,19 @@
 - `research-wiki/design/0004-legacy-compatible-baseline.md` 已批准并落实旧语义兼容的优化研究基线；
 - `research-wiki/design/0007-structure-aware-matching.md` 已批准并落实结构感知候选：统一 8 字门槛、表格按行
   提取、页码排除、原始 Markdown 定位和 schema v2；`0008` 将动态结果预算调整为输入字节数的 7 倍；
+- `research-wiki/design/0009-partial-html-table-recovery.md` 已批准并落实 HTML 表格局部恢复：空行不再连坐
+  整表，边界可确定的坏行修复后参与匹配，schema 更新为 v3；
 - 已实现结构感知 Markdown 分块与位置映射、exact、兼容 SimHash、精确召回 MIH、代表中心分组、SQLite
   单一事实源、有界分页、预算熔断、CLI 和 benchmark；
 - 已实现本地只读结果查看器，可按日期、测试序号和版本选择运行，浏览 exact/similar 组、代表证据和文档上下文；
   可选真实测试集根目录后，以摘要精确匹配并显示输入 Markdown 文件名；前端不接触文件系统，查看器不写回结果，
   也不承担人工标注或产品前端职责；
-- 80 个常规测试和 7 个前端组件测试通过；结构感知候选在七个真实用例上各运行 1 次，全部满足当前工程
-  预算，详见 `research-wiki/reference/structure-aware-benchmark-2026-08-14.md`。
+- 84 个常规测试和 7 个前端组件测试通过；HTML 表格恢复候选在七个真实用例上各运行 1 次，全部满足当前
+  工程预算，详见 `research-wiki/reference/partial-html-table-recovery-benchmark-2026-08-14.md`。
 
 结构感知候选的**规则和工程验收已完成**。真实结果已证明短内容、已识别页码和表格标签不再进入匹配，
-但文本关系质量和律师复核价值没有标注，不能据此宣称算法满足客户效果或已经成为 SaaS 产品决策。
+旧版 1,839 个失败表格块已恢复 19,506 个匹配单元，仅 3 处无法确定行归属的内容被排除。但文本关系质量和
+律师复核价值没有标注，不能据此宣称算法满足客户效果或已经成为 SaaS 产品决策。
 
 ## 关联位置
 

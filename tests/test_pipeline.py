@@ -266,6 +266,7 @@ def test_pipeline_matches_table_rows_but_retains_original_table_context(
     assert summary.counts["short_prose_blocks"] == 2
     assert summary.counts["layout_noise_blocks"] == 2
     assert summary.counts["html_table_blocks"] == 2
+    assert summary.counts["skipped_empty_table_rows"] == 2
     reader = ResultReader(output / "result.sqlite3")
     try:
         page = reader.fetch_group_page("exact", page_size=20)
@@ -292,6 +293,36 @@ def test_pipeline_matches_table_rows_but_retains_original_table_context(
         assert target["text"] == first_table
     finally:
         viewer.close()
+
+
+def test_pipeline_matches_recovered_table_rows_and_marks_the_source(
+    tmp_path, monkeypatch
+) -> None:
+    workspace = _prepare_workspace(tmp_path, monkeypatch)
+    recovered_table = (
+        "<table><tr><td>修复后的第一列内容<td>修复后的第二列内容</table>"
+    )
+    documents = _write_inputs(workspace, recovered_table, recovered_table)
+    output = workspace / "experiments" / "results" / "recovered-table"
+
+    summary = run_compare(
+        documents, output, CompareConfig(), case_id="recovered-table"
+    )
+
+    assert summary.counts["exact_groups"] == 1
+    assert summary.counts["html_table_recovered_blocks"] == 2
+    assert summary.counts["implicitly_closed_table_rows"] == 2
+    assert summary.counts["table_parse_failed_blocks"] == 0
+    reader = ResultReader(output / "result.sqlite3")
+    try:
+        detail = reader.fetch_group_detail("exact", "exact-000001")
+        assert detail["text"] == "修复后的第一列内容 修复后的第二列内容"
+        assert all(
+            occurrence["block_kind"] == "html_table_recovered"
+            for occurrence in detail["occurrences"]
+        )
+    finally:
+        reader.close()
 
 
 def test_pipeline_keeps_same_document_duplicates_out_of_exact(

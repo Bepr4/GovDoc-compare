@@ -336,7 +336,7 @@ describe("result viewer", () => {
             source_block_index: 4,
             source_unit_index: 2,
             unit_kind: "table_row",
-            block_kind: "html_table",
+            block_kind: "html_table_recovered",
             source_spans: [{ start: 11, end: 15 }],
           }],
         });
@@ -353,7 +353,7 @@ describe("result viewer", () => {
               source_block_id: "sb1",
               document_id: "d0001",
               block_index: 4,
-              block_kind: "html_table",
+              block_kind: "html_table_recovered",
               char_length: rawTable.length,
               text: rawTable,
               is_target: true,
@@ -370,8 +370,10 @@ describe("result viewer", () => {
 
     expect(await screen.findByText("用于匹配的表格行提取文本")).toBeVisible();
     expect(screen.getByText("项目名称 结算金额", { selector: ".document-text" })).toBeVisible();
-    expect(screen.getByText("表格 · 已提取第 3 行用于匹配")).toBeVisible();
-    const sourceSummary = await screen.findByText("原始 Markdown · HTML 表格");
+    expect(screen.getByText("表格 · 修复后提取 · 已提取第 3 行用于匹配")).toBeVisible();
+    const sourceSummary = await screen.findByText(
+      "原始 Markdown · HTML 表格 · 修复后提取",
+    );
     expect(screen.getByText(rawTable)).not.toBeVisible();
     await user.click(sourceSummary);
     expect(screen.getByText(rawTable)).toBeVisible();

@@ -341,7 +341,11 @@ def _ingest_documents(
     total_non_content_blocks = 0
     total_table_parse_failed_blocks = 0
     total_html_table_blocks = 0
+    total_html_table_recovered_blocks = 0
     total_pipe_table_blocks = 0
+    total_implicitly_closed_table_rows = 0
+    total_skipped_empty_table_rows = 0
+    total_unrecoverable_table_rows = 0
 
     for ordinal, document in enumerate(ordered):
         input_path = _validate_input_path(document.path, paths.output_dir)
@@ -380,7 +384,11 @@ def _ingest_documents(
         total_non_content_blocks += parsed.non_content_blocks
         total_table_parse_failed_blocks += parsed.table_parse_failed_blocks
         total_html_table_blocks += parsed.html_table_blocks
+        total_html_table_recovered_blocks += parsed.html_table_recovered_blocks
         total_pipe_table_blocks += parsed.pipe_table_blocks
+        total_implicitly_closed_table_rows += parsed.implicitly_closed_table_rows
+        total_skipped_empty_table_rows += parsed.skipped_empty_table_rows
+        total_unrecoverable_table_rows += parsed.unrecoverable_table_rows
         if total_blocks > config.max_blocks or total_source_blocks > config.max_blocks:
             raise UnsupportedStudyScaleError("block count exceeds the study envelope")
 
@@ -449,7 +457,11 @@ def _ingest_documents(
                 "non_content_blocks": parsed.non_content_blocks,
                 "table_parse_failed_blocks": parsed.table_parse_failed_blocks,
                 "html_table_blocks": parsed.html_table_blocks,
+                "html_table_recovered_blocks": parsed.html_table_recovered_blocks,
                 "pipe_table_blocks": parsed.pipe_table_blocks,
+                "implicitly_closed_table_rows": parsed.implicitly_closed_table_rows,
+                "skipped_empty_table_rows": parsed.skipped_empty_table_rows,
+                "unrecoverable_table_rows": parsed.unrecoverable_table_rows,
             }
         )
         telemetry.check_deadline()
@@ -463,7 +475,15 @@ def _ingest_documents(
     telemetry.set_count("non_content_blocks", total_non_content_blocks)
     telemetry.set_count("table_parse_failed_blocks", total_table_parse_failed_blocks)
     telemetry.set_count("html_table_blocks", total_html_table_blocks)
+    telemetry.set_count(
+        "html_table_recovered_blocks", total_html_table_recovered_blocks
+    )
     telemetry.set_count("pipe_table_blocks", total_pipe_table_blocks)
+    telemetry.set_count(
+        "implicitly_closed_table_rows", total_implicitly_closed_table_rows
+    )
+    telemetry.set_count("skipped_empty_table_rows", total_skipped_empty_table_rows)
+    telemetry.set_count("unrecoverable_table_rows", total_unrecoverable_table_rows)
     telemetry.set_count("canonical_texts", len(canonical_texts))
     telemetry.set_size("input_bytes", total_bytes)
     telemetry.set_size("input_codepoints", total_codepoints)

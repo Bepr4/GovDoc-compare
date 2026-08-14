@@ -73,3 +73,10 @@ similar 组从 1,154 变为 1,445，exact 组从 252 变为 2,938。组数没有
 当前没有文本关系或律师复核价值标注，因此不能报告 precision/recall，不能声称剩余结果都值得复核，也不能
 把本候选直接视为 GovDoc-SaaS 的生效算法。`002-21` 的候选数高于旧基线，`006-3` 的动态结果余量很小，
 分别是后续性能和容量研究需要继续关注的边界。
+
+与 2026-08-13 v4 基线从 source block、occurrence、理论 pair 池、candidate、verified edge、最终分组、结构
+过滤和工程开销逐层展开的对照，见
+[`structure-aware-vs-legacy-comparison-2026-08-14.md`](structure-aware-vs-legacy-comparison-2026-08-14.md)。
+
+本文发现的畸形表格整块丢弃风险已由后续 0009 局部恢复候选处理；固定运行和复核结果见
+[`partial-html-table-recovery-benchmark-2026-08-14.md`](partial-html-table-recovery-benchmark-2026-08-14.md)。
