@@ -1,0 +1,374 @@
+"""Direct, schema-v1 read queries for the local result viewer."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from pathlib import Path
+import sqlite3
+from typing import Any
+
+from govdoc_compare.storage import SCHEMA_VERSION, VIEW_PREVIEW_CHARS
+
+
+class ViewerQueryError(ValueError):
+    """A query is invalid or the result violates viewer expectations."""
+
+
+_PAGE_SIZES = {20, 50, 100}
+_CONTEXT_PREVIEW_CHARS = 4_000
+
+
+class ViewerQueries:
+    """Read one completed schema-v1 result without a compatibility abstraction."""
+
+    def __init__(self, database_path: Path) -> None:
+        if database_path.is_symlink() or not database_path.is_file():
+            raise ViewerQueryError("result database does not exist")
+        self.connection = sqlite3.connect(
+            f"{database_path.resolve(strict=True).as_uri()}?mode=ro&immutable=1",
+            uri=True,
+        )
+        self.connection.row_factory = sqlite3.Row
+        version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+        if version != SCHEMA_VERSION:
+            self.connection.close()
+            raise ViewerQueryError(f"unsupported result schema: {version}")
+
+    def close(self) -> None:
+        self.connection.close()
+
+    def counts(self) -> dict[str, int]:
+        tables = (
+            "documents",
+            "strings",
+            "occurrences",
+            "exact_groups",
+            "similar_groups",
+            "evidence_edges",
+        )
+        return {
+            table: int(
+                self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+            )
+            for table in tables
+        }
+
+    def fetch_group_page(
+        self,
+        category: str,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        min_length: int = 0,
+        min_documents: int = 2,
+        sort: str = "default",
+    ) -> dict[str, Any]:
+        if category not in {"exact", "similar"}:
+            raise ViewerQueryError("invalid category")
+        if page < 1 or page_size not in _PAGE_SIZES:
+            raise ViewerQueryError("invalid group page")
+        if min_length < 0 or min_documents < 2:
+            raise ViewerQueryError("invalid group filter")
+        allowed_sorts = {
+            "exact": {"default", "length_asc", "length_desc"},
+            "similar": {
+                "default",
+                "length_asc",
+                "length_desc",
+                "distance_asc",
+                "distance_desc",
+            },
+        }
+        if sort not in allowed_sorts[category]:
+            raise ViewerQueryError("invalid group sort")
+        offset = (page - 1) * page_size
+        rows, total = (
+            self._fetch_exact_page(
+                page_size, offset, min_length, min_documents, sort
+            )
+            if category == "exact"
+            else self._fetch_similar_page(
+                page_size, offset, min_length, min_documents, sort
+            )
+        )
+        items = [dict(row) for row in rows]
+        return {
+            "category": category,
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "has_more": offset + len(items) < total,
+            "items": items,
+        }
+
+    def fetch_group_detail(self, category: str, group_id: str) -> dict[str, Any]:
+        if category == "exact":
+            return self._fetch_exact_detail(group_id)
+        if category == "similar":
+            return self._fetch_similar_detail(group_id)
+        raise ViewerQueryError("invalid category")
+
+    def fetch_context(
+        self,
+        document_id: str,
+        block_index: int,
+        *,
+        radius: int = 2,
+        expanded_block: int | None = None,
+    ) -> dict[str, Any]:
+        if block_index < 0 or not 0 <= radius <= 5:
+            raise ViewerQueryError("invalid context range")
+        start = max(block_index - radius, 0)
+        end = block_index + radius
+        if expanded_block is not None and not start <= expanded_block <= end:
+            raise ViewerQueryError("expanded block is outside context")
+        target = self.connection.execute(
+            "SELECT 1 FROM occurrences WHERE document_id = ? AND block_index = ?",
+            (document_id, block_index),
+        ).fetchone()
+        if target is None:
+            raise KeyError("context target does not exist")
+        rows = self.connection.execute(
+            """SELECT o.occurrence_id, o.block_id, o.document_id, o.block_index,
+                      s.char_length,
+                      CASE WHEN o.block_index = ? THEN s.text
+                           ELSE substr(s.text, 1, ?) END AS text
+               FROM occurrences o
+               JOIN strings s ON s.string_id = o.display_string_id
+               WHERE o.document_id = ? AND o.block_index BETWEEN ? AND ?
+               ORDER BY o.block_index""",
+            (
+                expanded_block if expanded_block is not None else -1,
+                _CONTEXT_PREVIEW_CHARS,
+                document_id,
+                start,
+                end,
+            ),
+        ).fetchall()
+        items = self._with_spans(rows)
+        for item in items:
+            item["is_target"] = int(item["block_index"]) == block_index
+            item["truncated"] = (
+                int(item["char_length"]) > len(str(item["text"]))
+            )
+        return {
+            "document_id": document_id,
+            "target_block_index": block_index,
+            "radius": radius,
+            "blocks": items,
+        }
+
+    def _fetch_exact_page(
+        self,
+        limit: int,
+        offset: int,
+        min_length: int,
+        min_documents: int,
+        sort: str,
+    ) -> tuple[Sequence[sqlite3.Row], int]:
+        order = {
+            "default": "document_count DESC, char_length DESC, eg.group_id",
+            "length_asc": "char_length ASC, eg.group_id",
+            "length_desc": "char_length DESC, eg.group_id",
+        }[sort]
+        base = """SELECT eg.group_id, substr(s.text, 1, ?) AS text_preview,
+                         s.char_length,
+                         COUNT(DISTINCT o.document_id) AS document_count,
+                         COUNT(*) AS occurrence_count
+                  FROM exact_groups eg
+                  JOIN strings s ON s.string_id = eg.canonical_string_id
+                  JOIN exact_group_occurrences ego ON ego.group_id = eg.group_id
+                  JOIN occurrences o ON o.occurrence_id = ego.occurrence_id
+                  WHERE s.char_length >= ?
+                  GROUP BY eg.group_id
+                  HAVING COUNT(DISTINCT o.document_id) >= ?"""
+        parameters = (VIEW_PREVIEW_CHARS, min_length, min_documents)
+        total = int(
+            self.connection.execute(
+                f"SELECT COUNT(*) FROM ({base})", parameters
+            ).fetchone()[0]
+        )
+        rows = self.connection.execute(
+            f"{base} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*parameters, limit, offset),
+        ).fetchall()
+        return rows, total
+
+    def _fetch_similar_page(
+        self,
+        limit: int,
+        offset: int,
+        min_length: int,
+        min_documents: int,
+        sort: str,
+    ) -> tuple[Sequence[sqlite3.Row], int]:
+        order = {
+            "default": "document_count DESC, char_length DESC, max_distance ASC, sg.group_id",
+            "length_asc": "char_length ASC, sg.group_id",
+            "length_desc": "char_length DESC, sg.group_id",
+            "distance_asc": "max_distance ASC, sg.group_id",
+            "distance_desc": "max_distance DESC, sg.group_id",
+        }[sort]
+        base = """SELECT sg.group_id,
+                         substr(s.text, 1, ?) AS representative_preview,
+                         s.char_length,
+                         COUNT(DISTINCT o.document_id) AS document_count,
+                         COUNT(DISTINCT m.canonical_string_id) AS member_count,
+                         COUNT(DISTINCT o.occurrence_id) AS occurrence_count,
+                         (SELECT MAX(e.distance)
+                            FROM similar_group_evidence ge
+                            JOIN evidence_edges e ON e.edge_id = ge.edge_id
+                           WHERE ge.group_id = sg.group_id) AS max_distance
+                  FROM similar_groups sg
+                  JOIN strings s ON s.string_id = sg.representative_string_id
+                  JOIN similar_group_members m ON m.group_id = sg.group_id
+                  JOIN occurrences o ON o.canonical_string_id = m.canonical_string_id
+                  WHERE s.char_length >= ?
+                  GROUP BY sg.group_id
+                  HAVING COUNT(DISTINCT o.document_id) >= ?"""
+        parameters = (VIEW_PREVIEW_CHARS, min_length, min_documents)
+        total = int(
+            self.connection.execute(
+                f"SELECT COUNT(*) FROM ({base})", parameters
+            ).fetchone()[0]
+        )
+        rows = self.connection.execute(
+            f"{base} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*parameters, limit, offset),
+        ).fetchall()
+        return rows, total
+
+    def _fetch_exact_detail(self, group_id: str) -> dict[str, Any]:
+        row = self.connection.execute(
+            """SELECT eg.group_id, eg.canonical_string_id, s.text, s.char_length
+               FROM exact_groups eg
+               JOIN strings s ON s.string_id = eg.canonical_string_id
+               WHERE eg.group_id = ?""",
+            (group_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(group_id)
+        occurrences = self.connection.execute(
+            """SELECT o.occurrence_id, o.block_id, o.document_id, o.block_index
+               FROM exact_group_occurrences ego
+               JOIN occurrences o ON o.occurrence_id = ego.occurrence_id
+               WHERE ego.group_id = ?
+               ORDER BY o.document_id, o.block_index, o.occurrence_id""",
+            (group_id,),
+        ).fetchall()
+        return {
+            "category": "exact",
+            **dict(row),
+            "occurrences": self._with_spans(occurrences),
+        }
+
+    def _fetch_similar_detail(self, group_id: str) -> dict[str, Any]:
+        row = self.connection.execute(
+            """SELECT sg.group_id, sg.representative_string_id,
+                      s.text AS representative_text, s.char_length
+               FROM similar_groups sg
+               JOIN strings s ON s.string_id = sg.representative_string_id
+               WHERE sg.group_id = ?""",
+            (group_id,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(group_id)
+        representative_id = int(row["representative_string_id"])
+        member_rows = self.connection.execute(
+            """SELECT m.canonical_string_id, s.text, s.char_length
+               FROM similar_group_members m
+               JOIN strings s ON s.string_id = m.canonical_string_id
+               WHERE m.group_id = ?
+               ORDER BY CASE WHEN m.canonical_string_id = ? THEN 0 ELSE 1 END,
+                        m.canonical_string_id""",
+            (group_id, representative_id),
+        ).fetchall()
+        occurrence_rows = self.connection.execute(
+            """SELECT o.occurrence_id, o.block_id, o.document_id, o.block_index,
+                      o.canonical_string_id
+               FROM similar_group_members m
+               JOIN occurrences o ON o.canonical_string_id = m.canonical_string_id
+               WHERE m.group_id = ?
+               ORDER BY o.canonical_string_id, o.document_id, o.block_index,
+                        o.occurrence_id""",
+            (group_id,),
+        ).fetchall()
+        occurrences = self._with_spans(occurrence_rows)
+        by_member: dict[int, list[dict[str, Any]]] = {}
+        for occurrence in occurrences:
+            by_member.setdefault(int(occurrence["canonical_string_id"]), []).append(
+                occurrence
+            )
+        edge_rows = self.connection.execute(
+            """SELECT e.left_string_id, e.right_string_id, e.metric,
+                      e.distance, e.threshold
+               FROM similar_group_evidence ge
+               JOIN evidence_edges e ON e.edge_id = ge.edge_id
+               WHERE ge.group_id = ?
+               ORDER BY e.left_string_id, e.right_string_id""",
+            (group_id,),
+        ).fetchall()
+        evidence_by_member: dict[int, dict[str, Any]] = {}
+        for edge_row in edge_rows:
+            edge = dict(edge_row)
+            left = int(edge["left_string_id"])
+            right = int(edge["right_string_id"])
+            if left == representative_id:
+                member_id = right
+            elif right == representative_id:
+                member_id = left
+            else:
+                raise ViewerQueryError("group evidence is not representative-centered")
+            if member_id in evidence_by_member:
+                raise ViewerQueryError("group member has duplicate representative evidence")
+            evidence_by_member[member_id] = edge
+        members: list[dict[str, Any]] = []
+        for member_row in member_rows:
+            member = dict(member_row)
+            member_id = int(member["canonical_string_id"])
+            is_representative = member_id == representative_id
+            evidence = None if is_representative else evidence_by_member.get(member_id)
+            if not is_representative and evidence is None:
+                raise ViewerQueryError("group member lacks representative evidence")
+            member["is_representative"] = is_representative
+            member["evidence"] = evidence
+            member["occurrences"] = by_member.get(member_id, [])
+            if not member["occurrences"]:
+                raise ViewerQueryError("group member lacks occurrence")
+            members.append(member)
+        if not members or not bool(members[0]["is_representative"]):
+            raise ViewerQueryError("representative is not a group member")
+        if len(evidence_by_member) != len(members) - 1:
+            raise ViewerQueryError("group evidence count is inconsistent")
+        return {"category": "similar", **dict(row), "members": members}
+
+    def _with_spans(
+        self, occurrences: Sequence[sqlite3.Row]
+    ) -> list[dict[str, Any]]:
+        items = [dict(row) for row in occurrences]
+        if not items:
+            return items
+        occurrence_ids = [int(item["occurrence_id"]) for item in items]
+        spans: dict[int, list[dict[str, int]]] = {
+            occurrence_id: [] for occurrence_id in occurrence_ids
+        }
+        for offset in range(0, len(occurrence_ids), 500):
+            chunk = occurrence_ids[offset : offset + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            span_rows = self.connection.execute(
+                f"""SELECT occurrence_id, source_start, source_end
+                    FROM occurrence_spans
+                    WHERE occurrence_id IN ({placeholders})
+                    ORDER BY occurrence_id, ordinal""",
+                chunk,
+            ).fetchall()
+            for span in span_rows:
+                spans[int(span["occurrence_id"])].append(
+                    {
+                        "start": int(span["source_start"]),
+                        "end": int(span["source_end"]),
+                    }
+                )
+        for item in items:
+            item["source_spans"] = spans[int(item["occurrence_id"])]
+        return items
