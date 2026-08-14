@@ -128,10 +128,14 @@ h1, h2, h3, p { margin-top: 0; }
 .occurrence-tabs button { flex: 0 0 auto; border: 1px solid var(--line); background: white; border-radius: 999px; padding: 5px 8px; font-size: 10px; color: var(--muted); }
 .occurrence-tabs button.active { color: white; background: var(--green); border-color: var(--green); }
 .occurrence-meta { display: flex; flex-wrap: wrap; gap: 5px 14px; padding: 7px 10px; border-bottom: 1px solid var(--line); color: var(--muted); background: #fbfcfa; font-size: 9px; }
+.table-origin-badge { color: #8e4b10; background: var(--amber-soft); border-radius: 999px; padding: 3px 7px; }
 .context-blocks { padding: 8px; max-height: 36vh; overflow: auto; }
 .context-block { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 8px; padding: 9px 8px; border-radius: 7px; color: #52605c; }
 .context-block.target { background: var(--amber-soft); color: var(--ink); box-shadow: inset 2px 0 var(--amber); }
 .context-block p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; font-family: Georgia, "Noto Serif SC", serif; font-size: 12px; margin: 0; }
+.context-block.table-source p { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 11px; }
+.context-source-label { display: inline-block; margin-bottom: 5px; color: #8e4b10; font-size: 9px; font-weight: 800; }
+.table-source-details > summary { cursor: pointer; user-select: none; }
 .block-number { color: var(--muted); font-size: 10px; text-align: right; padding-top: 3px; }
 .text-button { padding: 5px 0 0; border: 0; background: none; color: var(--green); font-size: 10px; }
 .loading { min-height: 180px; display: flex; justify-content: center; align-items: center; gap: 10px; color: var(--muted); font-size: 13px; }

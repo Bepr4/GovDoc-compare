@@ -1,4 +1,4 @@
-"""Frozen configuration for the approved research baseline."""
+"""Frozen configuration for the approved structure-aware candidate."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 
-TEXT_PARSER_VERSION = "legacy-markdown-v1"
+TEXT_PARSER_VERSION = "structured-markdown-v2"
 NORMALIZER_VERSION = "legacy-whitespace-v1"
 SIMHASH_VERSION = "char-bigram-md5le64-v1"
 MIH_VERSION = "mih-4x16-v1"
@@ -19,7 +19,7 @@ class CompareConfig:
     """Explicit algorithm and resource limits for one research run."""
 
     hamming_threshold: int = 10
-    min_similar_chars: int = 8
+    min_match_chars: int = 8
     token_hash_cache_size: int = 131_072
     max_documents: int = 21
     max_input_bytes: int = 20 * 1024**2
@@ -37,8 +37,8 @@ class CompareConfig:
 
         if not 0 <= self.hamming_threshold <= 11:
             raise ValueError("hamming_threshold must be between 0 and 11")
-        if self.min_similar_chars < 0:
-            raise ValueError("min_similar_chars must be non-negative")
+        if self.min_match_chars != 8:
+            raise ValueError("min_match_chars is fixed at 8 by design 0007")
         if self.token_hash_cache_size <= 0:
             raise ValueError("token_hash_cache_size must be positive")
         if self.max_documents < 2:

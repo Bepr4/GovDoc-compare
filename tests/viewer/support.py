@@ -15,71 +15,88 @@ def create_completed_run(results_root: Path, run_id: str = "sample-run") -> Path
     storage.insert_document("d0001", 0, _digest("one"), 6_000, 6_000)
     storage.insert_document("d0002", 1, _digest("two"), 200, 200)
 
-    exact = storage.intern_string("共同条款", _digest("共同条款"))
+    exact = storage.intern_string("共同条款内容足够", _digest("共同条款内容足够"))
     left = storage.intern_string("代表文本 alpha", _digest("代表文本 alpha"))
     right = storage.intern_string("成员文本 alfa", _digest("成员文本 alfa"))
     third = storage.intern_string("另一成员 alpa", _digest("另一成员 alpa"))
-    context_before = storage.intern_string("前文", _digest("前文"))
+    context_before_text = "前文内容足够展示"
+    context_before = storage.intern_string(
+        context_before_text, _digest(context_before_text)
+    )
     long_context = "后文" * 2_500
     context_after = storage.intern_string(long_context, _digest(long_context))
 
     exact_occurrences = (
-        storage.insert_occurrence(
+        _insert_occurrence(
+            storage,
             block_id="d0001-b0000",
             document_id="d0001",
             block_index=0,
             display_string_id=exact,
             canonical_string_id=exact,
-            source_spans=(SourceSpan(0, 4),),
+            source_spans=(SourceSpan(0, 8),),
+            raw_markdown="共同条款内容足够",
         ),
-        storage.insert_occurrence(
+        _insert_occurrence(
+            storage,
             block_id="d0002-b0000",
             document_id="d0002",
             block_index=0,
             display_string_id=exact,
             canonical_string_id=exact,
-            source_spans=(SourceSpan(0, 4),),
+            source_spans=(SourceSpan(0, 8),),
+            raw_markdown="共同条款内容足够",
         ),
     )
-    storage.insert_occurrence(
+    _insert_occurrence(
+        storage,
         block_id="d0001-b0001",
         document_id="d0001",
         block_index=1,
         display_string_id=context_before,
         canonical_string_id=context_before,
-        source_spans=(SourceSpan(5, 7),),
+        source_spans=(SourceSpan(9, 17),),
+        raw_markdown=context_before_text,
     )
-    storage.insert_occurrence(
+    _insert_occurrence(
+        storage,
         block_id="d0001-b0002",
         document_id="d0001",
         block_index=2,
         display_string_id=left,
         canonical_string_id=left,
-        source_spans=(SourceSpan(8, 18),),
+        source_spans=(SourceSpan(18, 28),),
+        raw_markdown="代表文本 alpha",
     )
-    storage.insert_occurrence(
+    _insert_occurrence(
+        storage,
         block_id="d0001-b0003",
         document_id="d0001",
         block_index=3,
         display_string_id=context_after,
         canonical_string_id=context_after,
-        source_spans=(SourceSpan(19, 5_019),),
+        source_spans=(SourceSpan(29, 5_029),),
+        raw_markdown=long_context,
     )
-    storage.insert_occurrence(
+    _insert_occurrence(
+        storage,
         block_id="d0002-b0001",
         document_id="d0002",
         block_index=1,
         display_string_id=right,
         canonical_string_id=right,
-        source_spans=(SourceSpan(5, 14),),
+        source_spans=(SourceSpan(9, 18),),
+        raw_markdown="成员文本 alfa",
     )
-    storage.insert_occurrence(
+    _insert_occurrence(
+        storage,
         block_id="d0002-b0002",
         document_id="d0002",
         block_index=2,
         display_string_id=third,
         canonical_string_id=third,
-        source_spans=(SourceSpan(15, 24),),
+        source_spans=(SourceSpan(19, 28),),
+        raw_markdown="另一成员 alpa",
     )
     storage.insert_exact_group("exact-000001", exact, exact_occurrences)
     storage.insert_fingerprint(left, 0)
@@ -99,7 +116,7 @@ def create_completed_run(results_root: Path, run_id: str = "sample-run") -> Path
     storage.checkpoint_and_close()
 
     manifest = {
-        "schema_version": 1,
+        "schema_version": 3,
         "case_id": "synthetic-viewer",
         "status": "completed",
         "started_at": "2026-08-13T10:00:00+00:00",
@@ -116,14 +133,14 @@ def create_completed_run(results_root: Path, run_id: str = "sample-run") -> Path
             "permanent_evidence_edges": 2,
         },
         "sizes": {"result_bytes": (run_dir / "result.sqlite3").stat().st_size},
-        "config": {"hamming_threshold": 10, "min_similar_chars": 8},
+        "config": {"hamming_threshold": 10, "min_match_chars": 8},
         "algorithms": {
-            "text_parser": "legacy-markdown-v1",
+            "text_parser": "structured-markdown-v2",
             "normalizer": "legacy-whitespace-v1",
             "simhash": "char-bigram-md5le64-v1",
             "mih": "mih-4x16-v1",
             "grouping": "maximal-matching-star-v1",
-            "result_schema": 1,
+            "result_schema": 3,
         },
         "documents": [
             {"document_id": "d0001", "sha256": "secret-document-digest"},
@@ -136,6 +153,45 @@ def create_completed_run(results_root: Path, run_id: str = "sample-run") -> Path
         json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
     )
     return run_dir
+
+
+def _insert_occurrence(
+    storage: ResultStorage,
+    *,
+    block_id: str,
+    document_id: str,
+    block_index: int,
+    display_string_id: int,
+    canonical_string_id: int,
+    source_spans: tuple[SourceSpan, ...],
+    raw_markdown: str,
+    block_kind: str = "prose",
+    unit_kind: str = "prose",
+) -> int:
+    source_block_id = f"source-{document_id}-{block_index}"
+    source_start = min(span.start for span in source_spans)
+    source_end = source_start + len(raw_markdown)
+    raw_id = storage.intern_string(raw_markdown, _digest(raw_markdown))
+    storage.insert_source_block(
+        source_block_id=source_block_id,
+        document_id=document_id,
+        source_block_index=block_index,
+        block_kind=block_kind,
+        raw_markdown_string_id=raw_id,
+        source_start=source_start,
+        source_end=source_end,
+    )
+    return storage.insert_occurrence(
+        block_id=block_id,
+        document_id=document_id,
+        block_index=block_index,
+        source_block_id=source_block_id,
+        source_unit_index=0,
+        unit_kind=unit_kind,
+        display_string_id=display_string_id,
+        canonical_string_id=canonical_string_id,
+        source_spans=source_spans,
+    )
 
 
 def _digest(text: str) -> str:

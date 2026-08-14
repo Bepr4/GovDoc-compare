@@ -314,6 +314,72 @@ describe("result viewer", () => {
     );
   });
 
+  it("shows extracted table text and locates the original Markdown source block", async () => {
+    const user = userEvent.setup();
+    const rawTable = "<table><tr><td>项目名称</td><td>结算金额</td></tr></table>";
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/groups/exact/exact-000001")) {
+        return json({
+          category: "exact",
+          group_id: "exact-000001",
+          canonical_string_id: 1,
+          text: "项目名称 结算金额",
+          char_length: 9,
+          occurrences: [{
+            occurrence_id: 1,
+            block_id: "b1",
+            document_id: "d0001",
+            block_index: 3,
+            source_block_id: "sb1",
+            source_block_index: 4,
+            source_unit_index: 2,
+            unit_kind: "table_row",
+            block_kind: "html_table_recovered",
+            source_spans: [{ start: 11, end: 15 }],
+          }],
+        });
+      }
+      if (url.includes("/context?")) {
+        const params = new URL(url, "http://localhost").searchParams;
+        if (params.get("document_id") === "d0001") {
+          expect(params.get("block_index")).toBe("4");
+          return json({
+            document_id: "d0001",
+            target_block_index: 4,
+            radius: 2,
+            blocks: [{
+              source_block_id: "sb1",
+              document_id: "d0001",
+              block_index: 4,
+              block_kind: "html_table_recovered",
+              char_length: rawTable.length,
+              text: rawTable,
+              is_target: true,
+              truncated: false,
+              source_spans: [{ start: 0, end: rawTable.length }],
+            }],
+          });
+        }
+      }
+      return baseFetch(input, init);
+    });
+    window.history.replaceState({}, "", "/runs/sample-run/exact/exact-000001");
+    render(<App />);
+
+    expect(await screen.findByText("用于匹配的表格行提取文本")).toBeVisible();
+    expect(screen.getByText("项目名称 结算金额", { selector: ".document-text" })).toBeVisible();
+    expect(screen.getByText("表格 · 修复后提取 · 已提取第 3 行用于匹配")).toBeVisible();
+    const sourceSummary = await screen.findByText(
+      "原始 Markdown · HTML 表格 · 修复后提取",
+    );
+    expect(screen.getByText(rawTable)).not.toBeVisible();
+    await user.click(sourceSummary);
+    expect(screen.getByText(rawTable)).toBeVisible();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+  });
+
   it("shows an explicit API error", async () => {
     vi.mocked(fetch).mockImplementationOnce(() =>
       Promise.resolve(new Response(JSON.stringify({ error: "目录不可读" }), { status: 400 })),

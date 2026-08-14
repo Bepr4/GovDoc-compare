@@ -11,15 +11,13 @@ def test_queries_page_detail_and_context(tmp_path) -> None:
     reader = ViewerQueries(run / "result.sqlite3")
     try:
         exact = reader.fetch_group_page("exact", page_size=20)
-        similar = reader.fetch_group_page(
-            "similar", page_size=20, sort="distance_desc"
-        )
+        similar = reader.fetch_group_page("similar", page_size=20, sort="distance_desc")
         assert exact["total"] == 1
-        assert exact["items"][0]["text_preview"] == "共同条款"
+        assert exact["items"][0]["text_preview"] == "共同条款内容足够"
         assert similar["items"][0]["max_distance"] == 3
 
         exact_detail = reader.fetch_group_detail("exact", "exact-000001")
-        assert exact_detail["text"] == "共同条款"
+        assert exact_detail["text"] == "共同条款内容足够"
         assert [item["document_id"] for item in exact_detail["occurrences"]] == [
             "d0001",
             "d0002",
@@ -35,10 +33,13 @@ def test_queries_page_detail_and_context(tmp_path) -> None:
 
         context = reader.fetch_context("d0001", 2, radius=2)
         assert [block["block_index"] for block in context["blocks"]] == [0, 1, 2, 3]
-        assert next(block for block in context["blocks"] if block["is_target"])[
-            "text"
-        ] == "代表文本 alpha"
-        long_block = next(block for block in context["blocks"] if block["block_index"] == 3)
+        assert (
+            next(block for block in context["blocks"] if block["is_target"])["text"]
+            == "代表文本 alpha"
+        )
+        long_block = next(
+            block for block in context["blocks"] if block["block_index"] == 3
+        )
         assert long_block["truncated"] is True
         assert len(long_block["text"]) == 4_000
 

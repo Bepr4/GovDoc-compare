@@ -36,7 +36,11 @@ export interface Overview {
     peak_rss_bytes: number;
     counts: Record<string, number>;
     sizes: Record<string, number>;
-    config: { hamming_threshold?: number; min_similar_chars?: number };
+    config: {
+      hamming_threshold?: number;
+      min_match_chars?: number;
+      min_similar_chars?: number;
+    };
     algorithms: Record<string, string | number>;
     git: { commit: string | null; dirty: boolean | null };
   };
@@ -74,6 +78,11 @@ export interface Occurrence {
   document_id: string;
   block_index: number;
   canonical_string_id?: number;
+  source_block_id?: string;
+  source_block_index?: number;
+  source_unit_index?: number;
+  unit_kind?: "prose" | "table_row";
+  block_kind?: string;
   source_spans: SourceSpan[];
 }
 
@@ -114,7 +123,14 @@ export interface SimilarDetail {
 
 export type GroupDetail = ExactDetail | SimilarDetail;
 
-export interface ContextBlock extends Occurrence {
+export interface ContextBlock {
+  occurrence_id?: number;
+  block_id?: string;
+  source_block_id?: string;
+  document_id: string;
+  block_index: number;
+  block_kind?: string;
+  source_spans: SourceSpan[];
   char_length: number;
   text: string;
   is_target: boolean;

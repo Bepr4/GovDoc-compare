@@ -1,4 +1,4 @@
-"""Direct, schema-v1 read queries for the local result viewer."""
+"""Direct read queries for the explicitly supported result schemas."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from govdoc_compare.storage import SCHEMA_VERSION, VIEW_PREVIEW_CHARS
+from govdoc_compare.storage import SUPPORTED_SCHEMA_VERSIONS, VIEW_PREVIEW_CHARS
 
 
 class ViewerQueryError(ValueError):
@@ -19,7 +19,7 @@ _CONTEXT_PREVIEW_CHARS = 4_000
 
 
 class ViewerQueries:
-    """Read one completed schema-v1 result without a compatibility abstraction."""
+    """Read a completed supported result without writing it."""
 
     def __init__(self, database_path: Path) -> None:
         if database_path.is_symlink() or not database_path.is_file():
@@ -30,22 +30,25 @@ class ViewerQueries:
         )
         self.connection.row_factory = sqlite3.Row
         version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
-        if version != SCHEMA_VERSION:
+        if version not in SUPPORTED_SCHEMA_VERSIONS:
             self.connection.close()
             raise ViewerQueryError(f"unsupported result schema: {version}")
+        self.schema_version = version
 
     def close(self) -> None:
         self.connection.close()
 
     def counts(self) -> dict[str, int]:
-        tables = (
+        tables = [
             "documents",
             "strings",
             "occurrences",
             "exact_groups",
             "similar_groups",
             "evidence_edges",
-        )
+        ]
+        if self.schema_version >= 2:
+            tables.insert(2, "source_blocks")
         return {
             table: int(
                 self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
@@ -83,9 +86,7 @@ class ViewerQueries:
             raise ViewerQueryError("invalid group sort")
         offset = (page - 1) * page_size
         rows, total = (
-            self._fetch_exact_page(
-                page_size, offset, min_length, min_documents, sort
-            )
+            self._fetch_exact_page(page_size, offset, min_length, min_documents, sort)
             if category == "exact"
             else self._fetch_similar_page(
                 page_size, offset, min_length, min_documents, sort
@@ -122,6 +123,13 @@ class ViewerQueries:
         end = block_index + radius
         if expanded_block is not None and not start <= expanded_block <= end:
             raise ViewerQueryError("expanded block is outside context")
+        if self.schema_version >= 2:
+            return self._fetch_v2_context(
+                document_id,
+                block_index,
+                radius=radius,
+                expanded_block=expanded_block,
+            )
         target = self.connection.execute(
             "SELECT 1 FROM occurrences WHERE document_id = ? AND block_index = ?",
             (document_id, block_index),
@@ -148,12 +156,62 @@ class ViewerQueries:
         items = self._with_spans(rows)
         for item in items:
             item["is_target"] = int(item["block_index"]) == block_index
-            item["truncated"] = (
-                int(item["char_length"]) > len(str(item["text"]))
-            )
+            item["truncated"] = int(item["char_length"]) > len(str(item["text"]))
         return {
             "document_id": document_id,
             "target_block_index": block_index,
+            "radius": radius,
+            "blocks": items,
+        }
+
+    def _fetch_v2_context(
+        self,
+        document_id: str,
+        source_block_index: int,
+        *,
+        radius: int,
+        expanded_block: int | None,
+    ) -> dict[str, Any]:
+        start = max(source_block_index - radius, 0)
+        end = source_block_index + radius
+        target = self.connection.execute(
+            """SELECT 1 FROM source_blocks
+               WHERE document_id = ? AND source_block_index = ?""",
+            (document_id, source_block_index),
+        ).fetchone()
+        if target is None:
+            raise KeyError("context target does not exist")
+        rows = self.connection.execute(
+            """SELECT sb.source_block_id, sb.document_id,
+                      sb.source_block_index AS block_index, sb.block_kind,
+                      sb.source_start, sb.source_end, raw.char_length,
+                      CASE WHEN sb.source_block_index = ? THEN raw.text
+                           ELSE substr(raw.text, 1, ?) END AS text
+               FROM source_blocks sb
+               JOIN strings raw ON raw.string_id = sb.raw_markdown_string_id
+               WHERE sb.document_id = ? AND sb.source_block_index BETWEEN ? AND ?
+               ORDER BY sb.source_block_index""",
+            (
+                expanded_block if expanded_block is not None else -1,
+                _CONTEXT_PREVIEW_CHARS,
+                document_id,
+                start,
+                end,
+            ),
+        ).fetchall()
+        items = [dict(row) for row in rows]
+        for item in items:
+            item["source_spans"] = [
+                {
+                    "start": int(item.pop("source_start")),
+                    "end": int(item.pop("source_end")),
+                }
+            ]
+            item["is_target"] = int(item["block_index"]) == source_block_index
+            item["truncated"] = int(item["char_length"]) > len(str(item["text"]))
+        return {
+            "document_id": document_id,
+            "target_block_index": source_block_index,
             "radius": radius,
             "blocks": items,
         }
@@ -248,10 +306,13 @@ class ViewerQueries:
         ).fetchone()
         if row is None:
             raise KeyError(group_id)
+        source_columns, source_join = self._occurrence_source_sql()
         occurrences = self.connection.execute(
-            """SELECT o.occurrence_id, o.block_id, o.document_id, o.block_index
+            f"""SELECT o.occurrence_id, o.block_id, o.document_id, o.block_index
+                       {source_columns}
                FROM exact_group_occurrences ego
                JOIN occurrences o ON o.occurrence_id = ego.occurrence_id
+               {source_join}
                WHERE ego.group_id = ?
                ORDER BY o.document_id, o.block_index, o.occurrence_id""",
             (group_id,),
@@ -283,11 +344,13 @@ class ViewerQueries:
                         m.canonical_string_id""",
             (group_id, representative_id),
         ).fetchall()
+        source_columns, source_join = self._occurrence_source_sql()
         occurrence_rows = self.connection.execute(
-            """SELECT o.occurrence_id, o.block_id, o.document_id, o.block_index,
-                      o.canonical_string_id
+            f"""SELECT o.occurrence_id, o.block_id, o.document_id, o.block_index,
+                      o.canonical_string_id {source_columns}
                FROM similar_group_members m
                JOIN occurrences o ON o.canonical_string_id = m.canonical_string_id
+               {source_join}
                WHERE m.group_id = ?
                ORDER BY o.canonical_string_id, o.document_id, o.block_index,
                         o.occurrence_id""",
@@ -320,7 +383,9 @@ class ViewerQueries:
             else:
                 raise ViewerQueryError("group evidence is not representative-centered")
             if member_id in evidence_by_member:
-                raise ViewerQueryError("group member has duplicate representative evidence")
+                raise ViewerQueryError(
+                    "group member has duplicate representative evidence"
+                )
             evidence_by_member[member_id] = edge
         members: list[dict[str, Any]] = []
         for member_row in member_rows:
@@ -342,9 +407,16 @@ class ViewerQueries:
             raise ViewerQueryError("group evidence count is inconsistent")
         return {"category": "similar", **dict(row), "members": members}
 
-    def _with_spans(
-        self, occurrences: Sequence[sqlite3.Row]
-    ) -> list[dict[str, Any]]:
+    def _occurrence_source_sql(self) -> tuple[str, str]:
+        if self.schema_version == 1:
+            return "", ""
+        return (
+            ", o.source_block_id, sb.source_block_index, "
+            "o.source_unit_index, o.unit_kind, sb.block_kind",
+            "JOIN source_blocks sb ON sb.source_block_id = o.source_block_id",
+        )
+
+    def _with_spans(self, occurrences: Sequence[sqlite3.Row]) -> list[dict[str, Any]]:
         items = [dict(row) for row in occurrences]
         if not items:
             return items

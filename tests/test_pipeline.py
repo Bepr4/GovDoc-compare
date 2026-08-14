@@ -13,8 +13,9 @@ from govdoc_compare.errors import (
     UnsupportedStudyScaleError,
 )
 from govdoc_compare.models import InputDocument
-from govdoc_compare.pipeline import run_compare
+from govdoc_compare.pipeline import _result_byte_budget, run_compare
 from govdoc_compare.storage import ResultReader
+from govdoc_compare.viewer.queries import ViewerQueries
 
 
 def _prepare_workspace(tmp_path: Path, monkeypatch) -> Path:
@@ -48,8 +49,8 @@ def test_pipeline_publishes_complete_result_and_safe_manifests(
     workspace = _prepare_workspace(tmp_path, monkeypatch)
     documents = _write_inputs(
         workspace,
-        "短\n\nabcdefghij common suffix\n\nunique first",
-        "短\n\nabcdefghij common suffiy\n\nunique second",
+        "短\n\n共同条款内容足够长\n\nabcdefghij common suffix\n\nunique first",
+        "短\n\n共同条款内容足够长\n\nabcdefghij common suffiy\n\nunique second",
     )
     output = workspace / "experiments" / "results" / "success"
 
@@ -69,8 +70,13 @@ def test_pipeline_publishes_complete_result_and_safe_manifests(
     reader = ResultReader(output / "result.sqlite3")
     counts = reader.counts()
     assert counts["exact_groups"] == 1
-    assert reader.fetch_group_page("exact")["items"][0]["text_preview"] == "短"
-    assert reader.fetch_group_detail("exact", "exact-000001")["text"] == "短"
+    assert counts["source_blocks"] == 8
+    assert reader.fetch_group_page("exact")["items"][0]["text_preview"] == (
+        "共同条款内容足够长"
+    )
+    assert reader.fetch_group_detail("exact", "exact-000001")["text"] == (
+        "共同条款内容足够长"
+    )
     reader.close()
     assert not any((workspace / "experiments" / "tmp").iterdir())
 
@@ -235,6 +241,90 @@ def test_pipeline_accepts_empty_documents_and_no_matches(tmp_path, monkeypatch) 
         reader.close()
 
 
+def test_pipeline_matches_table_rows_but_retains_original_table_context(
+    tmp_path, monkeypatch
+) -> None:
+    workspace = _prepare_workspace(tmp_path, monkeypatch)
+    first_table = (
+        '<table border="1"><tr><td>项目名称</td><td>结算金额(元)</td><td></td></tr>'
+        "<tr><td>1</td><td>暂列金额</td><td>57020.25</td></tr>"
+        "<tr><td></td><td></td><td></td></tr></table>"
+    )
+    second_table = first_table.replace('border="1"', 'border="0"')
+    documents = _write_inputs(
+        workspace,
+        f"注：    特此声明\n\n第49页 共58页\n\n{first_table}\n\n非表格普通正文甲内容",
+        f"注：    特此声明\n\n第49页 共58页\n\n{second_table}\n\n非表格普通正文乙内容",
+    )
+    output = workspace / "experiments" / "results" / "structured-table"
+
+    summary = run_compare(
+        documents, output, CompareConfig(), case_id="structured-table"
+    )
+
+    assert summary.counts["exact_groups"] == 2
+    assert summary.counts["short_prose_blocks"] == 2
+    assert summary.counts["layout_noise_blocks"] == 2
+    assert summary.counts["html_table_blocks"] == 2
+    assert summary.counts["skipped_empty_table_rows"] == 2
+    reader = ResultReader(output / "result.sqlite3")
+    try:
+        page = reader.fetch_group_page("exact", page_size=20)
+        texts = {
+            reader.fetch_group_detail("exact", item["group_id"])["text"]
+            for item in page["items"]
+        }
+        assert texts == {"项目名称 结算金额(元)", "1 暂列金额 57020.25"}
+        for item in page["items"]:
+            detail = reader.fetch_group_detail("exact", item["group_id"])
+            assert all(
+                occurrence["unit_kind"] == "table_row"
+                and occurrence["block_kind"] == "html_table"
+                for occurrence in detail["occurrences"]
+            )
+    finally:
+        reader.close()
+
+    viewer = ViewerQueries(output / "result.sqlite3")
+    try:
+        context = viewer.fetch_context("d0001", 2)
+        target = next(block for block in context["blocks"] if block["is_target"])
+        assert target["block_kind"] == "html_table"
+        assert target["text"] == first_table
+    finally:
+        viewer.close()
+
+
+def test_pipeline_matches_recovered_table_rows_and_marks_the_source(
+    tmp_path, monkeypatch
+) -> None:
+    workspace = _prepare_workspace(tmp_path, monkeypatch)
+    recovered_table = (
+        "<table><tr><td>修复后的第一列内容<td>修复后的第二列内容</table>"
+    )
+    documents = _write_inputs(workspace, recovered_table, recovered_table)
+    output = workspace / "experiments" / "results" / "recovered-table"
+
+    summary = run_compare(
+        documents, output, CompareConfig(), case_id="recovered-table"
+    )
+
+    assert summary.counts["exact_groups"] == 1
+    assert summary.counts["html_table_recovered_blocks"] == 2
+    assert summary.counts["implicitly_closed_table_rows"] == 2
+    assert summary.counts["table_parse_failed_blocks"] == 0
+    reader = ResultReader(output / "result.sqlite3")
+    try:
+        detail = reader.fetch_group_detail("exact", "exact-000001")
+        assert detail["text"] == "修复后的第一列内容 修复后的第二列内容"
+        assert all(
+            occurrence["block_kind"] == "html_table_recovered"
+            for occurrence in detail["occurrences"]
+        )
+    finally:
+        reader.close()
+
+
 def test_pipeline_keeps_same_document_duplicates_out_of_exact(
     tmp_path, monkeypatch
 ) -> None:
@@ -280,3 +370,9 @@ def test_pipeline_enforces_result_byte_budget_and_cleans_result(
         run_compare(documents, output, config, case_id="result-budget")
 
     assert sorted(path.name for path in output.iterdir()) == ["failure.json"]
+
+
+def test_result_byte_budget_uses_minimum_seven_times_and_absolute_limit() -> None:
+    assert _result_byte_budget(1, 100 * 1024**2) == 5 * 1024**2
+    assert _result_byte_budget(2 * 1024**2, 100 * 1024**2) == 14 * 1024**2
+    assert _result_byte_budget(20 * 1024**2, 100 * 1024**2) == 100 * 1024**2

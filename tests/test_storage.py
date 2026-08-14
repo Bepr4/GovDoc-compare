@@ -14,17 +14,58 @@ def _digest(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _insert_occurrence(
+    storage: ResultStorage,
+    *,
+    block_id: str,
+    document_id: str,
+    block_index: int,
+    display_string_id: int,
+    canonical_string_id: int,
+    source_spans: tuple[SourceSpan, ...],
+    source_span: SourceSpan | None = None,
+) -> int:
+    parent_span = source_span or SourceSpan(
+        min(span.start for span in source_spans),
+        max(span.end for span in source_spans),
+    )
+    raw = "x" * (parent_span.end - parent_span.start)
+    raw_id = storage.intern_string(raw, _digest(raw))
+    source_block_id = f"source-{document_id}-{block_index}"
+    storage.insert_source_block(
+        source_block_id=source_block_id,
+        document_id=document_id,
+        source_block_index=block_index,
+        block_kind="prose",
+        raw_markdown_string_id=raw_id,
+        source_start=parent_span.start,
+        source_end=parent_span.end,
+    )
+    return storage.insert_occurrence(
+        block_id=block_id,
+        document_id=document_id,
+        block_index=block_index,
+        source_block_id=source_block_id,
+        source_unit_index=0,
+        unit_kind="prose",
+        display_string_id=display_string_id,
+        canonical_string_id=canonical_string_id,
+        source_spans=source_spans,
+    )
+
+
 def test_storage_constraints_validation_and_paging(tmp_path) -> None:
     database = tmp_path / "result.sqlite3"
     storage = ResultStorage(database)
     storage.insert_document("d0001", 0, _digest("one"), 20, 20)
     storage.insert_document("d0002", 1, _digest("two"), 20, 20)
 
-    exact_id = storage.intern_string("短", _digest("短"))
+    exact_id = storage.intern_string("exact text", _digest("exact text"))
     left_id = storage.intern_string("left similar", _digest("left similar"))
     right_id = storage.intern_string("right similar", _digest("right similar"))
     occurrence_ids = [
-        storage.insert_occurrence(
+        _insert_occurrence(
+            storage,
             block_id="block-1",
             document_id="d0001",
             block_index=0,
@@ -32,7 +73,8 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
             canonical_string_id=exact_id,
             source_spans=(SourceSpan(0, 1),),
         ),
-        storage.insert_occurrence(
+        _insert_occurrence(
+            storage,
             block_id="block-2",
             document_id="d0002",
             block_index=0,
@@ -40,7 +82,8 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
             canonical_string_id=exact_id,
             source_spans=(SourceSpan(0, 1),),
         ),
-        storage.insert_occurrence(
+        _insert_occurrence(
+            storage,
             block_id="block-3",
             document_id="d0001",
             block_index=1,
@@ -48,7 +91,8 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
             canonical_string_id=left_id,
             source_spans=(SourceSpan(2, 14),),
         ),
-        storage.insert_occurrence(
+        _insert_occurrence(
+            storage,
             block_id="block-4",
             document_id="d0002",
             block_index=1,
@@ -72,17 +116,21 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
 
     connection = sqlite3.connect(database)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone() == (1,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
         assert connection.execute(
             "SELECT MIN(length(simhash64)), MAX(length(simhash64)) FROM fingerprints"
         ).fetchone() == (8, 8)
+        assert connection.execute(
+            "SELECT MIN(length(sha256)), MAX(length(sha256)) FROM strings"
+        ).fetchone() == (32, 32)
     finally:
         connection.close()
 
     reader = ResultReader(database)
     assert reader.counts() == {
         "documents": 2,
-        "strings": 3,
+        "strings": 6,
+        "source_blocks": 4,
         "occurrences": 4,
         "exact_groups": 1,
         "similar_groups": 1,
@@ -90,12 +138,13 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
     }
     exact_page = reader.fetch_group_page("exact", page_size=1)
     similar_page = reader.fetch_group_page("similar", page_size=1)
-    assert exact_page["items"][0]["text_preview"] == "短"
+    assert exact_page["items"][0]["text_preview"] == "exact text"
     assert exact_page["items"][0]["document_count"] == 2
     assert similar_page["items"][0]["representative_preview"] == "left similar"
     assert similar_page["items"][0]["max_distance"] == 2
     exact_detail = reader.fetch_group_detail("exact", "exact-000001")
-    assert exact_detail["text"] == "短"
+    assert exact_detail["text"] == "exact text"
+    assert exact_detail["occurrences"][0]["block_kind"] == "prose"
     assert exact_detail["occurrences"][0]["source_spans"] == [{"start": 0, "end": 1}]
     detail = reader.fetch_group_detail("similar", "similar-000001")
     assert detail["representative_text"] == "left similar"
@@ -111,9 +160,10 @@ def test_storage_validation_rejects_exact_occurrence_with_wrong_canonical(
     storage = ResultStorage(tmp_path / "invalid-exact.sqlite3")
     storage.insert_document("d0001", 0, _digest("one"), 3, 3)
     storage.insert_document("d0002", 1, _digest("two"), 3, 3)
-    first_id = storage.intern_string("a", _digest("a"))
-    second_id = storage.intern_string("b", _digest("b"))
-    first_occurrence = storage.insert_occurrence(
+    first_id = storage.intern_string("first text", _digest("first text"))
+    second_id = storage.intern_string("second text", _digest("second text"))
+    first_occurrence = _insert_occurrence(
+        storage,
         block_id="block-1",
         document_id="d0001",
         block_index=0,
@@ -121,7 +171,8 @@ def test_storage_validation_rejects_exact_occurrence_with_wrong_canonical(
         canonical_string_id=first_id,
         source_spans=(SourceSpan(0, 1),),
     )
-    second_occurrence = storage.insert_occurrence(
+    second_occurrence = _insert_occurrence(
+        storage,
         block_id="block-2",
         document_id="d0002",
         block_index=0,
@@ -146,14 +197,16 @@ def test_storage_validation_rejects_exact_occurrence_with_wrong_canonical(
 def test_storage_validation_rejects_out_of_bounds_source_span(tmp_path) -> None:
     storage = ResultStorage(tmp_path / "invalid-span.sqlite3")
     storage.insert_document("d0001", 0, _digest("one"), 3, 3)
-    string_id = storage.intern_string("text", _digest("text"))
-    storage.insert_occurrence(
+    string_id = storage.intern_string("text data", _digest("text data"))
+    _insert_occurrence(
+        storage,
         block_id="block-1",
         document_id="d0001",
         block_index=0,
         display_string_id=string_id,
         canonical_string_id=string_id,
         source_spans=(SourceSpan(0, 4),),
+        source_span=SourceSpan(0, 3),
     )
 
     with pytest.raises(ResultInvariantError, match="source span is invalid"):
@@ -169,9 +222,10 @@ def test_storage_validation_rejects_representative_outside_group(tmp_path) -> No
     representative_id = storage.intern_string(
         "representative", _digest("representative")
     )
-    left_id = storage.intern_string("left", _digest("left"))
-    right_id = storage.intern_string("right", _digest("right"))
-    storage.insert_occurrence(
+    left_id = storage.intern_string("left text", _digest("left text"))
+    right_id = storage.intern_string("right text", _digest("right text"))
+    _insert_occurrence(
+        storage,
         block_id="block-1",
         document_id="d0001",
         block_index=0,
@@ -179,7 +233,8 @@ def test_storage_validation_rejects_representative_outside_group(tmp_path) -> No
         canonical_string_id=left_id,
         source_spans=(SourceSpan(0, 1),),
     )
-    storage.insert_occurrence(
+    _insert_occurrence(
+        storage,
         block_id="block-2",
         document_id="d0002",
         block_index=0,
@@ -213,9 +268,10 @@ def test_storage_validation_recomputes_evidence_distance(tmp_path) -> None:
     storage = ResultStorage(tmp_path / "invalid-distance.sqlite3")
     storage.insert_document("d0001", 0, _digest("one"), 3, 3)
     storage.insert_document("d0002", 1, _digest("two"), 3, 3)
-    left_id = storage.intern_string("left", _digest("left"))
-    right_id = storage.intern_string("right", _digest("right"))
-    storage.insert_occurrence(
+    left_id = storage.intern_string("left text", _digest("left text"))
+    right_id = storage.intern_string("right text", _digest("right text"))
+    _insert_occurrence(
+        storage,
         block_id="block-1",
         document_id="d0001",
         block_index=0,
@@ -223,7 +279,8 @@ def test_storage_validation_recomputes_evidence_distance(tmp_path) -> None:
         canonical_string_id=left_id,
         source_spans=(SourceSpan(0, 1),),
     )
-    storage.insert_occurrence(
+    _insert_occurrence(
+        storage,
         block_id="block-2",
         document_id="d0002",
         block_index=0,
@@ -256,9 +313,10 @@ def test_storage_validation_requires_exact_group_for_cross_document_text(
     storage = ResultStorage(tmp_path / "missing-exact.sqlite3")
     storage.insert_document("d0001", 0, _digest("one"), 3, 3)
     storage.insert_document("d0002", 1, _digest("two"), 3, 3)
-    string_id = storage.intern_string("a", _digest("a"))
+    string_id = storage.intern_string("same text", _digest("same text"))
     for index, document_id in enumerate(("d0001", "d0002"), start=1):
-        storage.insert_occurrence(
+        _insert_occurrence(
+            storage,
             block_id=f"block-{index}",
             document_id=document_id,
             block_index=0,
@@ -279,8 +337,9 @@ def test_storage_validation_requires_exact_group_for_cross_document_text(
 def test_storage_validation_rejects_tampered_string_metadata(tmp_path) -> None:
     storage = ResultStorage(tmp_path / "invalid-string.sqlite3")
     storage.insert_document("d0001", 0, _digest("one"), 3, 3)
-    string_id = storage.intern_string("text", _digest("text"))
-    storage.insert_occurrence(
+    string_id = storage.intern_string("text data", _digest("text data"))
+    _insert_occurrence(
+        storage,
         block_id="block-1",
         document_id="d0001",
         block_index=0,
@@ -294,6 +353,32 @@ def test_storage_validation_rejects_tampered_string_metadata(tmp_path) -> None:
     )
 
     with pytest.raises(ResultInvariantError, match="string metadata is invalid"):
+        storage.validate()
+
+    storage.close()
+
+
+def test_storage_validation_rejects_invalid_prose_source_unit(tmp_path) -> None:
+    storage = ResultStorage(tmp_path / "invalid-source-unit.sqlite3")
+    storage.insert_document("d0001", 0, _digest("one"), 3, 3)
+    string_id = storage.intern_string("text data", _digest("text data"))
+    occurrence_id = _insert_occurrence(
+        storage,
+        block_id="block-1",
+        document_id="d0001",
+        block_index=0,
+        display_string_id=string_id,
+        canonical_string_id=string_id,
+        source_spans=(SourceSpan(0, 1),),
+    )
+    storage.connection.execute(
+        "UPDATE occurrences SET source_unit_index = 1 WHERE occurrence_id = ?",
+        (occurrence_id,),
+    )
+
+    with pytest.raises(
+        ResultInvariantError, match="occurrence source relation is invalid"
+    ):
         storage.validate()
 
     storage.close()
