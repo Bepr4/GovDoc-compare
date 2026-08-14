@@ -6,6 +6,25 @@
 2. 在真实测试集上复现并度量基线算法的效果与性能；
 3. 探索/验证改进算法（阈值、指纹方案、分块策略、大规模场景优化等），为 `GovDoc-SaaS` 的 compare 能力重建提供算法决策依据。
 
+## 当前阶段
+
+当前已建立研究仓库的协作与文档治理基础：
+
+- `AGENTS.md` 与 `CLAUDE.md` 提供同步的 Agent 协作规则；
+- `research-wiki/` 区分设计记录、当前说明、参考事实、操作指南和临时材料；
+- `.claude/tools/check_agent_docs_consistent.py` 检查两份入口规则是否漂移。
+- 已只读分析旧 compare 代码、提交历史和历史结果存量，
+  `research-wiki/design/0002-legacy-compare-analysis.md` 已批准冻结；
+- `research-wiki/design/0003-compare-requirements.md` 已批准研究需求、逻辑契约和暂定验收预算；
+- `research-wiki/design/0004-legacy-compatible-baseline.md` 已批准并落实旧语义兼容的优化研究基线；
+- 已实现旧 Markdown 分块与位置映射、exact、兼容 SimHash、精确召回 MIH、代表中心分组、SQLite 单一事实源、
+  有界分页、预算熔断、CLI 和 benchmark；
+- 57 个常规测试与 8 个真实测试通过；七个真实用例各 3 轮 benchmark 全部满足当前工程预算，详见
+  `research-wiki/reference/legacy-baseline-benchmark-2026-08-13.md`。
+
+旧语义基线的**工程验收已完成**。文本关系质量、OCR 分层效果和律师复核价值尚未标注，不能据此宣称
+算法满足客户效果；下一阶段应先设计双轴标注与质量验收，再决定继续优化旧语义还是比较新算法。
+
 ## 关联位置
 
 | 对象 | 路径 | 地位 |
@@ -21,16 +40,30 @@
 | `001-2` | 2 | 建筑工程投标（创和 vs 腾晖） | 超大匹配量：近似匹配 >120 万对，review.json 5.9GB |
 | `002-21` | 21 | 江门中心医院维修服务 | N 文件场景，无历史 JSON 输出，仅有输入 md + 审核 docx |
 | `003-10` | 10 | 珠海物业管理服务 | 有完整历史输出（summary/blocks/match_index），可作基线对照 |
+| `004-2` | 2 | 汕头内海湾保洁服务采购（招标文件） | 段落规模悬殊（631 vs 2122），匹配 1562 对，完整历史输出 |
+| `005-3` | 3 | 鹤山"平安通"服务响应文件 | 大段落量（4k–6k/文件），匹配 1385 对，完整历史输出 |
+| `006-3` | 3 | 横琴公文辅助 AI 系统投标（含 OCR） | 含 OCR 噪声，段落规模悬殊（348–5294），匹配 641 对，完整历史输出 |
+| `007-4` | 4 | 横琴德智广场改造工程软装采购投标（纯文字） | 纯文字场景，匹配 823 对，完整历史输出 |
 
-每个用例的 `uploads/`（预处理 md）是**对比输入**，`*_reviewed.docx` 是历史输出的审核文档，`review.json`/`summary.json` 等是旧实现的产出。
+每个用例的 `uploads/`（预处理 md）是**对比输入**，`*_reviewed.docx` 是历史输出的审核文档，`review.json`/`summary.json` 等是旧实现的产出。每个用例目录下有自带 `README.md`，记录来源会话与匹配统计。测试集总目录说明见 `/home/lihaoze/gov_test_data/compare/readme.md`。
 
 ## 目录结构
 
-```
+```text
 GovDoc-compare/
-├── research/     # 调研笔记：旧算法分析、测试集画像、文献/方案调研
-├── experiments/  # 实验脚本与结果：基线复现、度量、算法对比实验
-└── src/          # 可复用的实验性算法实现（研究用，非生产代码）
+├── AGENTS.md           # Agent 协作与研究执行规范
+├── CLAUDE.md           # AGENTS.md 的同步镜像
+├── pyproject.toml      # Python 包和测试配置
+├── .claude/tools/      # 轻量静态检查
+├── src/govdoc_compare/ # 已批准的研究基线实现
+├── tests/              # 合成、契约和外部真实用例测试
+├── research/           # benchmark 与安全结果检查脚本
+└── research-wiki/
+    ├── design/         # 获批后冻结的设计记录
+    ├── explanation/    # 当前有效机制及原因
+    ├── reference/      # 代码无法完整表达的可查询事实
+    ├── guides/         # 已验证的操作步骤
+    └── scratch/        # 计划、调研和未收敛草稿
 ```
 
 ## 运行环境
@@ -41,8 +74,18 @@ Python 3.11，conda 环境复用 `GovDoc-SaaS`：
 conda run -n GovDoc-SaaS python <script>
 ```
 
+当前可用检查：
+
+```bash
+conda run -n GovDoc-SaaS python .claude/tools/check_agent_docs_consistent.py .
+conda run -n GovDoc-SaaS python -m pytest -q
+```
+
+实际运行、结果检查和真实 benchmark 步骤见
+`research-wiki/guides/run-legacy-compatible-baseline.md`。
+
 ## 研究纪律
 
-- 本项目代码是**研究代码**，不直接复制进 GovDoc-SaaS；结论以设计文档形式回流到 `GovDoc-SaaS/research-wiki/design/`。
+- 本项目代码是**研究代码**，不直接复制进 GovDoc-SaaS；研究结论进入产品前，必须在 SaaS 仓库独立评审并形成其自己的设计记录。
 - 测试集只读，实验产出写到本仓库 `experiments/` 下，不回写测试集目录。
 - 大文件（如 GB 级 review.json）不进 git，见 `.gitignore`。

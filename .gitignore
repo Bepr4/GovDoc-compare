@@ -2,12 +2,20 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+build/
+dist/
 .venv/
 venv/
+.env
+.env.*
+!.env.example
 
 # 实验产出（大文件、中间结果）
 experiments/results/
 experiments/tmp/
+data/
+logs/
+tests/outputs/
 *.jsonl.gz
 *.parquet
 
