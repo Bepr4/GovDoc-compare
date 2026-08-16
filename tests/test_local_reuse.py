@@ -7,7 +7,7 @@ import sqlite3
 
 import pytest
 
-from govdoc_compare.alignment import align_local
+from govdoc_compare.alignment import AlignmentResult, _coalesce, align_local
 from govdoc_compare.config import (
     LocalReuseConfig,
     RunLimits,
@@ -30,7 +30,7 @@ from govdoc_compare.structured_text import parse_structured_blocks
 from govdoc_compare.viewer.queries import ViewerQueries
 from govdoc_compare.viewer.catalog import ResultCatalog
 from govdoc_compare.validation import validate_local_reuse
-from govdoc_compare.errors import ResultInvariantError
+from govdoc_compare.errors import BudgetExceededError, ResultInvariantError
 from govdoc_compare.winnowing import fingerprint_text
 
 
@@ -94,6 +94,128 @@ def test_banded_alignment_records_insertions_and_is_deterministic() -> None:
     assert first is not None
     assert first.edit_count == 2
     assert any(operation.op == "insert" for operation in first.ops)
+
+
+def test_banded_alignment_reports_work_before_deadline_failure() -> None:
+    reported_cells: list[int] = []
+
+    def stop_after_first_batch() -> None:
+        if reported_cells:
+            raise BudgetExceededError("synthetic deadline")
+
+    with pytest.raises(BudgetExceededError, match="synthetic deadline"):
+        align_local(
+            "甲" * 500,
+            "甲" * 500,
+            band_chars=24,
+            check_deadline=stop_after_first_batch,
+            on_cells=reported_cells.append,
+        )
+
+    assert reported_cells
+    assert sum(reported_cells) > 0
+
+
+def test_banded_alignment_matches_independent_small_matrix_oracle() -> None:
+    generator = random.Random(20260816)
+    alphabet = "甲乙丙丁"
+    for _ in range(200):
+        left = "".join(generator.choice(alphabet) for _ in range(generator.randrange(1, 13)))
+        right = "".join(generator.choice(alphabet) for _ in range(generator.randrange(1, 13)))
+        band_chars = generator.randrange(1, 6)
+        expected_diagonal = generator.randrange(-3, 4)
+
+        assert align_local(
+            left,
+            right,
+            band_chars=band_chars,
+            expected_diagonal=expected_diagonal,
+        ) == _matrix_alignment_oracle(
+            left,
+            right,
+            band_chars=band_chars,
+            expected_diagonal=expected_diagonal,
+        )
+
+
+def _matrix_alignment_oracle(
+    left: str, right: str, *, band_chars: int, expected_diagonal: int
+) -> AlignmentResult | None:
+    scores = [[0] * (len(right) + 1) for _ in range(len(left) + 1)]
+    trace = [["stop"] * (len(right) + 1) for _ in range(len(left) + 1)]
+    priorities = {"diag": 0, "delete": 1, "insert": 2, "stop": 3}
+    best_score = 0
+    best_cell = (0, 0)
+    for i in range(1, len(left) + 1):
+        center = i + expected_diagonal
+        start = max(1, center - band_chars)
+        end = min(len(right), center + band_chars)
+        for j in range(start, end + 1):
+            choices = (
+                (
+                    scores[i - 1][j - 1]
+                    + (2 if left[i - 1] == right[j - 1] else -1),
+                    "diag",
+                ),
+                (scores[i - 1][j] - 1, "delete"),
+                (scores[i][j - 1] - 1, "insert"),
+                (0, "stop"),
+            )
+            score, operation = max(
+                choices, key=lambda value: (value[0], -priorities[value[1]])
+            )
+            scores[i][j] = score
+            if score > 0:
+                trace[i][j] = operation
+            if score > best_score or (
+                score == best_score and score > 0 and (i, j) < best_cell
+            ):
+                best_score = score
+                best_cell = (i, j)
+    if best_score <= 0:
+        return None
+
+    i, j = best_cell
+    end_i, end_j = i, j
+    steps: list[tuple[str, int, int, int, int]] = []
+    while i > 0 and j >= 0:
+        operation = trace[i][j]
+        if operation == "stop":
+            break
+        if operation == "diag":
+            op = "equal" if left[i - 1] == right[j - 1] else "replace"
+            steps.append((op, i - 1, i, j - 1, j))
+            i -= 1
+            j -= 1
+        elif operation == "delete":
+            steps.append(("delete", i - 1, i, j, j))
+            i -= 1
+        else:
+            steps.append(("insert", i, i, j - 1, j))
+            j -= 1
+    start_i, start_j = i, j
+    steps.reverse()
+    ops = _coalesce(
+        [
+            (op, ls - start_i, le - start_i, rs - start_j, re - start_j)
+            for op, ls, le, rs, re in steps
+        ]
+    )
+    edits = sum(
+        max(op.left_end - op.left_start, op.right_end - op.right_start)
+        for op in ops
+        if op.op != "equal"
+    )
+    aligned = max(end_i - start_i, end_j - start_j, 1)
+    return AlignmentResult(
+        left_start=start_i,
+        left_end=end_i,
+        right_start=start_j,
+        right_end=end_j,
+        edit_count=edits,
+        edit_ratio=edits / aligned,
+        ops=ops,
+    )
 
 
 def test_stream_builder_joins_prose_but_keeps_table_rows_as_hard_boundaries() -> None:
@@ -232,7 +354,7 @@ def _brute_chain_pairs(
     return chains
 
 
-def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -> None:
+def _prepare_local_pipeline_case(tmp_path, monkeypatch, run_id: str):
     monkeypatch.setattr("govdoc_compare.pipeline._repository_root", lambda: tmp_path)
     (tmp_path / "experiments" / "results").mkdir(parents=True)
     (tmp_path / "experiments" / "tmp").mkdir(parents=True)
@@ -253,8 +375,15 @@ def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -
         "其他说明开始\n\n共同条款要求供应商及时提交\n\n全部证明材料并承担相应责任\n\n其他说明结束",
         encoding="utf-8",
     )
-    output = tmp_path / "experiments" / "results" / "local-reuse" / "synthetic-v1"
+    output = tmp_path / "experiments" / "results" / "local-reuse" / run_id
     documents = [InputDocument("d0001", first), InputDocument("d0002", second)]
+    return documents, output
+
+
+def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -> None:
+    documents, output = _prepare_local_pipeline_case(
+        tmp_path, monkeypatch, "synthetic-v1"
+    )
 
     summary = run_compare(
         documents,
@@ -279,7 +408,19 @@ def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -
     assert "seed_pair_upper_bound" in manifest["counts"]
     assert "context_seed_pair_upper_bound" in manifest["counts"]
     assert "seed_pairs_emitted" in manifest["counts"]
+    assert manifest["counts"]["alignment_cells"] > 0
+    assert manifest["counts"]["alignments_started"] == manifest["counts"][
+        "alignments_completed"
+    ]
     assert "overlapping_regions" in manifest["counts"]
+    assert set(manifest["component_seconds"]) == {
+        "stream_building",
+        "fingerprinting",
+        "seed_pairing",
+        "seed_chaining",
+        "alignment",
+        "region_filtering",
+    }
 
     structured_output = (
         tmp_path
@@ -301,6 +442,9 @@ def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -
         record["algorithm_id"]
         for record in catalog.comparison_runs("local-reuse:synthetic-v1")
     } == {"local-reuse", "structured-simhash"}
+    safe_manifest = catalog.read_safe_manifest("local-reuse:synthetic-v1")
+    assert safe_manifest["counts"]["alignment_cells"] > 0
+    assert "seed_pairing" in safe_manifest["component_seconds"]
 
     reader = ResultReader(output / "result.sqlite3")
     try:
@@ -356,3 +500,40 @@ def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -
             validate_local_reuse(connection, expected_threshold=0.25)
     finally:
         connection.close()
+
+
+def test_local_reuse_failure_publishes_safe_alignment_progress(
+    tmp_path, monkeypatch
+) -> None:
+    documents, output = _prepare_local_pipeline_case(
+        tmp_path, monkeypatch, "failure-v1"
+    )
+
+    def fail_alignment(*_args, on_cells, **_kwargs):
+        on_cells(321)
+        raise BudgetExceededError("synthetic alignment deadline")
+
+    monkeypatch.setattr("govdoc_compare.local_reuse.align_local", fail_alignment)
+
+    with pytest.raises(BudgetExceededError, match="synthetic alignment deadline"):
+        run_compare(
+            documents,
+            output,
+            case_id="synthetic-failure",
+            comparison_id="cmp-synthetic-failure",
+            limits=RunLimits(),
+            algorithm=_config(),
+        )
+
+    assert sorted(path.name for path in output.iterdir()) == ["failure.json"]
+    failure_text = (output / "failure.json").read_text(encoding="utf-8")
+    failure = json.loads(failure_text)
+    assert failure["schema_version"] == 3
+    assert failure["stage"] == "matching"
+    assert failure["counts"]["alignments_started"] == 1
+    assert failure["counts"]["alignment_cells"] == 321
+    assert failure["counts"]["current_alignment_cells"] == 321
+    assert failure["counts"]["current_alignment_left_chars"] > 0
+    assert failure["component_seconds"]["alignment"] >= 0
+    assert "共同条款" not in failure_text
+    assert "first.md" not in failure_text

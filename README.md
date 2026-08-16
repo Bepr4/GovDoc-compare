@@ -23,6 +23,8 @@
   整表，边界可确定的坏行修复后参与匹配，schema 更新为 v3；
 - `research-wiki/design/0010-local-reuse-and-multi-algorithm-results.md` 已批准并落实：保留
   `structured-simhash`，新增不依赖段落边界的 `local-reuse`，两种算法显式选择并分别写入算法父目录；
+- `research-wiki/design/0011-local-reuse-performance-diagnostics.md` 已批准并落实：matching 记录六个匿名
+  子阶段、DP 格子和 chaining 工作量，失败 schema v3 保留安全进度，benchmark 在单例失败后继续；
 - 新运行统一使用 manifest v2 和算法无关 schema v4；局部复用已经实现连续 prose stream、Winnowing、
   高频 context/common seed、位置链、有界局部编辑对齐、跨块 source spans 和规范 alignment ops；
 - 已实现结构感知 Markdown 分块与位置映射、两条算法路线、代表中心分组、SQLite 单一事实源、有界分页、
@@ -36,12 +38,17 @@
   空闲页被计入结果字节预算而失败；发布前压实数据库后，三个失败用例按相同参数和预算重跑均成功；
   `local-reuse` 成功 2/7，4 次因 300 秒墙钟预算超限失败，`002-21` 因 block 数超过当前研究包络失败。
   只有 `004-2` 的两套算法同时成功并形成可切换 sibling；该轮 `local-reuse` 用时 135.03 秒，11,828 个
-  seed pair 形成 1,393 个 alignment candidate 并接受 201 个区间。
+  seed pair 形成 1,393 个 alignment candidate 并接受 201 个区间。随后对六个进入 matching 的用例按原参数
+  诊断：banded alignment 在 `001/004/005/007` 占 matching 的 93.9%–97.7%，`006` 占 81.9%；`003` 的
+  stream building 与 alignment 分别为 141.82 和 144.11 秒。对齐器稳定只能处理约 65–70 万 DP 格子/秒，
+  已确认是首要性能热点，详细匿名证据见
+  `research-wiki/reference/local-reuse-performance-diagnostics-2026-08-16.md`。
 
 两套算法共存的**代码和合成工程验收已完成**。历史真实结果已证明短内容、已识别页码和表格标签不再进入匹配，
 旧版 1,839 个失败表格块已恢复 19,506 个匹配单元，仅 3 处无法确定行归属的内容被排除。但文本关系质量和
 律师复核价值没有标注；首轮七用例实验暴露的结果空闲页预算问题已经修复，局部复用仍存在运行时间和研究
-包络问题，不能据此宣称算法满足客户效果、优于 SimHash 或已经成为 SaaS 产品决策。
+包络问题。性能诊断只定位了工程成本，没有改变候选结果或证明文本关系质量，不能据此宣称算法满足客户效果、
+优于 SimHash 或已经成为 SaaS 产品决策。
 
 ## 关联位置
 

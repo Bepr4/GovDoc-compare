@@ -106,10 +106,25 @@ conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
 | `006-3` | 失败，结果字节预算超限 | 成功，70.84 秒 |
 | `007-4` | 成功，4.68 秒 | 失败，matching 超过 300 秒墙钟预算 |
 
-`research/benchmark.py` 当前在任一算法失败后立即结束本次调用。为确保每套算法都被尝试一次，本轮对
-`002-21`、`003-10`、`006-3` 分别补跑了仅含 `local-reuse` 的调用；这些补跑不会与已经失败的
-`structured-simhash` 结果形成可切换 sibling。只有 `004-2` 的两套完成运行通过 comparison/case/摘要校验，
-查看器返回两个 sibling。单轮结果只能说明当前工程包络与性能，不能代替文本关系质量或律师复核价值评估。
+`research/benchmark.py` 现在会在单个运行失败后继续尝试本次选择的其他算法、轮次和用例，并在全部结束后
+统一返回非零。每个失败仍是独立失败结果，不会与完成运行形成可切换 sibling。上表记录的是修改调度行为前
+的首轮事实：当时对 `002-21`、`003-10`、`006-3` 分别做过仅含 `local-reuse` 的补跑，只有 `004-2` 的两套
+完成运行通过 comparison/case/摘要校验。单轮结果只能说明当前工程包络与性能，不能代替文本关系质量或
+律师复核价值评估。
+
+### 4.1 读取性能诊断
+
+local-reuse 成功 manifest 和失败 schema v3 都会保存匿名 `component_seconds` 与工作量计数。排查 300 秒
+超时时先看最后一个子阶段，再结合：
+
+- `alignment_cells`、`alignments_completed` 和 `alignment_candidates` 判断局部对齐完成比例；
+- `current_alignment_*` 判断是否停在一个长窗口内部；
+- `chain_*_scanned` 与 `chain_endpoint_candidates` 判断位置链范围查询成本；
+- `stream_chars` 与 `stream_building` 判断来源映射成本。
+
+失败目录仍只能包含 `failure.json`，不得为了调试保留 staging 数据库或打印原文。2026-08-16 使用本指南固定
+参数得到的首轮诊断与计数口径见
+`../reference/local-reuse-performance-diagnostics-2026-08-16.md`。
 
 首轮三个 `structured-simhash` 结果预算失败的根因是：v4 在删除未成组 item 后没有压实 SQLite，物理文件仍
 包含 freelist 空闲页，而预算按整个文件大小计算。发布流程增加 `VACUUM` 后，使用相同算法参数、300 秒时间
@@ -135,5 +150,6 @@ conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
 | `5` | 算法、存储或内部一致性错误 |
 
 结果预算同时应用 5 MiB 下限、输入字节数 7 倍动态值和 100 MiB 绝对上限。受控失败目录只应包含
-`failure.json`。若进程被系统强制终止，确认进程已经退出后再检查对应算法目录内的点前缀 staging 和
-`experiments/tmp/compare-*`，不要误删已完成结果。
+`failure.json`；schema v3 中的 counts、sizes 和 component seconds 都是白名单匿名数值。若进程被系统强制
+终止，确认进程已经退出后再检查对应算法目录内的点前缀 staging 和 `experiments/tmp/compare-*`，不要误删
+已完成结果。

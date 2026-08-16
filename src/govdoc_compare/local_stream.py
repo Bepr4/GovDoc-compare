@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 
@@ -56,6 +57,8 @@ def build_local_streams(
     source: str,
     parsed: StructuredParseResult,
     source_block_ids: dict[int, str],
+    *,
+    check_deadline: Callable[[], None] | None = None,
 ) -> tuple[LocalStream, ...]:
     """Join only consecutive prose units; keep every table row as a hard stream."""
 
@@ -73,7 +76,12 @@ def build_local_streams(
             if text_parts:
                 text_parts.append(" ")
                 map_parts.append(None)
-            unit_map = _map_unit(unit, source, source_block_ids[unit.source_block_index])
+            unit_map = _map_unit(
+                unit,
+                source,
+                source_block_ids[unit.source_block_index],
+                check_deadline=check_deadline,
+            )
             text_parts.append(unit.canonical_text)
             map_parts.extend(unit_map)
         stream_index = len(streams)
@@ -88,7 +96,7 @@ def build_local_streams(
         )
         prose_units = []
 
-    for unit in parsed.match_units:
+    for unit_index, unit in enumerate(parsed.match_units):
         if unit.unit_kind == "prose":
             if last_source_index is not None and unit.source_block_index != last_source_index + 1:
                 flush_prose()
@@ -97,7 +105,12 @@ def build_local_streams(
             continue
         flush_prose()
         last_source_index = None
-        unit_map = _map_unit(unit, source, source_block_ids[unit.source_block_index])
+        unit_map = _map_unit(
+            unit,
+            source,
+            source_block_ids[unit.source_block_index],
+            check_deadline=check_deadline,
+        )
         stream_index = len(streams)
         streams.append(
             LocalStream(
@@ -108,12 +121,18 @@ def build_local_streams(
                 source_map=unit_map,
             )
         )
+        if check_deadline is not None and unit_index % 100 == 0:
+            check_deadline()
     flush_prose()
     return tuple(streams)
 
 
 def _map_unit(
-    unit: MatchUnit, source: str, source_block_id: str
+    unit: MatchUnit,
+    source: str,
+    source_block_id: str,
+    *,
+    check_deadline: Callable[[], None] | None = None,
 ) -> tuple[MappedChar | None, ...]:
     """Compose cleanup and normalization mappings without changing match text."""
 
@@ -126,7 +145,7 @@ def _map_unit(
             candidate_chars.append(" ")
             candidate_map.append(None)
         cursor = 0
-        for char in cleaned:
+        for char_index, char in enumerate(cleaned):
             found = raw.find(char, cursor)
             if found < 0:
                 found = min(cursor, max(len(raw) - 1, 0))
@@ -136,6 +155,8 @@ def _map_unit(
             candidate_map.append(
                 MappedChar(source_block_id, span.start + found) if raw else None
             )
+            if check_deadline is not None and char_index % 10_000 == 0:
+                check_deadline()
 
     candidate = "".join(candidate_chars)
     if candidate == unit.canonical_text:
@@ -143,9 +164,11 @@ def _map_unit(
 
     mapped: list[MappedChar | None] = [None] * len(unit.canonical_text)
     matcher = SequenceMatcher(None, unit.canonical_text, candidate, autojunk=False)
-    for left, right, size in matcher.get_matching_blocks():
+    for block_index, (left, right, size) in enumerate(matcher.get_matching_blocks()):
         for offset in range(size):
             mapped[left + offset] = candidate_map[right + offset]
+        if check_deadline is not None and block_index % 100 == 0:
+            check_deadline()
     known = [index for index, value in enumerate(mapped) if value is not None]
     fallback = (
         MappedChar(source_block_id, unit.source_spans[0].start)
@@ -157,4 +180,6 @@ def _map_unit(
             continue
         nearest = min(known, key=lambda known_index: abs(known_index - index)) if known else None
         mapped[index] = mapped[nearest] if nearest is not None else fallback
+        if check_deadline is not None and index % 10_000 == 0:
+            check_deadline()
     return tuple(mapped)

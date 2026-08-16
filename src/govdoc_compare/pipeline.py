@@ -257,6 +257,7 @@ def run_compare(
                 "input_size_bucket": _size_bucket(ingest.total_input_bytes),
                 "counts": telemetry.counts,
                 "stage_seconds": telemetry.stage_seconds,
+                "component_seconds": telemetry.component_seconds,
                 "elapsed_seconds": telemetry.elapsed(),
                 "peak_rss_bytes": manifest["peak_rss_bytes"],
                 "sizes": telemetry.sizes,
@@ -272,6 +273,7 @@ def run_compare(
             counts=dict(telemetry.counts),
         )
     except BaseException as exc:
+        failure_diagnostics = telemetry.failure_snapshot()
         if spool is not None:
             spool.close()
         if storage is not None:
@@ -292,6 +294,7 @@ def run_compare(
             config.algorithm_id,
             telemetry.stage,
             public_error,
+            failure_diagnostics,
         )
         if not isinstance(exc, Exception):
             raise
@@ -429,20 +432,29 @@ def _run_local_reuse(
 ) -> EdgeSpool:
     streams: list[LocalStream] = []
     block_indexes: dict[str, int] = {}
-    for document in documents:
-        for index, source_block_id in document.source_block_ids.items():
-            block_indexes[source_block_id] = index
-        streams.extend(
-            build_local_streams(
+    stream_chars = 0
+    with telemetry.component("stream_building"):
+        for document in documents:
+            for index, source_block_id in document.source_block_ids.items():
+                block_indexes[source_block_id] = index
+            document_streams = build_local_streams(
                 document.document_id,
                 document.source,
                 document.parsed,
                 document.source_block_ids,
+                check_deadline=telemetry.check_deadline,
             )
-        )
-    telemetry.set_count("local_streams", len(streams))
+            streams.extend(document_streams)
+            stream_chars += sum(len(stream.text) for stream in document_streams)
+            telemetry.set_count("local_streams", len(streams))
+            telemetry.set_count("stream_chars", stream_chars)
+            telemetry.check_deadline()
     regions, stats = find_reuse_regions(
-        streams, config, check_deadline=telemetry.check_deadline
+        streams,
+        config,
+        check_deadline=telemetry.check_deadline,
+        report_progress=telemetry.set_count,
+        component_timer=telemetry.component,
     )
     for name, value in stats.__dict__.items():
         telemetry.set_count(name, int(value))
@@ -794,6 +806,7 @@ def _publish_failure(
     algorithm_id: str,
     stage: str,
     error: CompareError,
+    diagnostics: dict[str, Any],
 ) -> None:
     if output_dir.exists() or output_dir.is_symlink():
         return
@@ -804,7 +817,7 @@ def _publish_failure(
         _write_json(
             failure_staging / "failure.json",
             {
-                "schema_version": 2,
+                "schema_version": 3,
                 "case_id": case_id,
                 "comparison_id": comparison_id,
                 "algorithm_id": algorithm_id,
@@ -812,6 +825,7 @@ def _publish_failure(
                 "stage": stage,
                 "error_type": type(error).__name__,
                 "message": str(error),
+                **diagnostics,
             },
         )
         if not output_dir.exists() and not output_dir.is_symlink():

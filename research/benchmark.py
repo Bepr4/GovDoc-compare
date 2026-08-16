@@ -10,9 +10,16 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from collections.abc import Sequence
 from typing import Any
 
 from govdoc_compare import InputDocument, StructuredSimHashConfig
+from govdoc_compare.telemetry import (
+    PIPELINE_COMPONENTS,
+    PIPELINE_STAGES,
+    SAFE_FAILURE_COUNT_NAMES,
+    SAFE_FAILURE_SIZE_NAMES,
+)
 
 
 CASES = ("001-2", "002-21", "003-10", "004-2", "005-3", "006-3", "007-4")
@@ -28,7 +35,12 @@ EXPECTED_DOCUMENTS = {
 _SAFE_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,23}")
 
 
-def main() -> int:
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    repository_root: Path | None = None,
+    timestamp: str | None = None,
+) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-root", type=Path, default=_default_data_root())
     parser.add_argument("--case", action="append", choices=CASES)
@@ -52,7 +64,7 @@ def main() -> int:
     parser.add_argument("--max-seed-pairs", type=int)
     parser.add_argument("--max-alignment-candidates", type=int)
     parser.add_argument("--timeout-seconds", type=float, default=300.0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.data_root is None:
         parser.error("--data-root or GOVDOC_COMPARE_DATA_ROOT is required")
@@ -86,12 +98,13 @@ def main() -> int:
             "--hamming-threshold requires --algorithm structured-simhash"
         )
 
-    repository_root = Path(__file__).resolve().parents[1]
+    repository_root = repository_root or Path(__file__).resolve().parents[1]
     results_root = repository_root / "experiments" / "results"
     results_root.mkdir(parents=True, exist_ok=True)
     selected_cases = tuple(args.case or CASES)
-    timestamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    timestamp = timestamp or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     records: list[dict[str, Any]] = []
+    had_failure = False
 
     for case_id in selected_cases:
         documents = discover_documents(args.data_root, case_id)
@@ -156,21 +169,22 @@ def main() -> int:
                     text=True,
                 )
                 if completed.returncode != 0:
+                    had_failure = True
                     failure = _read_failure(output_dir)
-                    records.append(
-                        {
-                            "case_id": case_id,
-                            "comparison_id": comparison_id,
-                            "algorithm_id": algorithm,
-                            "run": run_number,
-                            "status": "failed",
-                            "error_type": failure.get("error_type", "SubprocessError"),
-                            "exit_code": completed.returncode,
-                        }
-                    )
+                    record = {
+                        "case_id": case_id,
+                        "comparison_id": comparison_id,
+                        "algorithm_id": algorithm,
+                        "run": run_number,
+                        "status": "failed",
+                        "error_type": _safe_error_type(failure.get("error_type")),
+                        "exit_code": completed.returncode,
+                        **_safe_failure_diagnostics(failure),
+                    }
+                    records.append(record)
                     print(json.dumps(records[-1], ensure_ascii=False), flush=True)
                     _write_summary(results_root, args.output_prefix, timestamp, records)
-                    return 1
+                    continue
 
                 manifest = json.loads(
                     (output_dir / "manifest.json").read_text(encoding="utf-8")
@@ -187,6 +201,7 @@ def main() -> int:
                     "counts": manifest["counts"],
                     "sizes": manifest["sizes"],
                     "stage_seconds": manifest["stage_seconds"],
+                    "component_seconds": manifest.get("component_seconds", {}),
                     "implementation_sha256": manifest["algorithm"][
                         "implementation_sha256"
                     ],
@@ -194,7 +209,7 @@ def main() -> int:
                 records.append(record)
                 print(json.dumps(record, ensure_ascii=False), flush=True)
                 _write_summary(results_root, args.output_prefix, timestamp, records)
-    return 0
+    return 1 if had_failure else 0
 
 
 def discover_documents(data_root: Path, case_id: str) -> list[InputDocument]:
@@ -226,7 +241,7 @@ def _write_summary(
 ) -> None:
     target = results_root / f"{prefix}-{timestamp}-benchmark-summary.json"
     target.write_text(
-        json.dumps({"schema_version": 1, "runs": records}, ensure_ascii=False, indent=2)
+        json.dumps({"schema_version": 2, "runs": records}, ensure_ascii=False, indent=2)
         + "\n",
         encoding="utf-8",
     )
@@ -237,6 +252,41 @@ def _read_failure(output_dir: Path) -> dict[str, Any]:
     if not failure_path.is_file():
         return {}
     return json.loads(failure_path.read_text(encoding="utf-8"))
+
+
+def _safe_error_type(value: object) -> str:
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,63}", value):
+        return value
+    return "SubprocessError"
+
+
+def _safe_failure_diagnostics(failure: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    elapsed = failure.get("elapsed_seconds")
+    peak_rss = failure.get("peak_rss_bytes")
+    if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+        result["elapsed_seconds"] = elapsed
+    if isinstance(peak_rss, int) and not isinstance(peak_rss, bool):
+        result["peak_rss_bytes"] = peak_rss
+    approved_names = {
+        "stage_seconds": frozenset(PIPELINE_STAGES),
+        "component_seconds": frozenset(PIPELINE_COMPONENTS),
+        "counts": SAFE_FAILURE_COUNT_NAMES,
+        "sizes": SAFE_FAILURE_SIZE_NAMES,
+    }
+    for name, allowed in approved_names.items():
+        values = failure.get(name)
+        if not isinstance(values, dict):
+            continue
+        result[name] = {
+            key: value
+            for key, value in values.items()
+            if isinstance(key, str)
+            and key in allowed
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+        }
+    return result
 
 
 if __name__ == "__main__":

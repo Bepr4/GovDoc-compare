@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from govdoc_compare.models import AlignmentOp
@@ -24,6 +25,8 @@ def align_local(
     *,
     band_chars: int,
     expected_diagonal: int = 0,
+    check_deadline: Callable[[], None] | None = None,
+    on_cells: Callable[[int], None] | None = None,
 ) -> AlignmentResult | None:
     """Return the best positive Smith-Waterman path inside an edit band."""
 
@@ -33,12 +36,14 @@ def align_local(
     trace: dict[tuple[int, int], str] = {}
     best_score = 0
     best_cell = (0, 0)
+    pending_cells = 0
     for i in range(1, len(left) + 1):
         current: dict[int, int] = {}
         center = i + expected_diagonal
         start = max(1, center - band_chars)
         end = min(len(right), center + band_chars)
         for j in range(start, end + 1):
+            pending_cells += 1
             diagonal = previous.get(j - 1, 0) + (2 if left[i - 1] == right[j - 1] else -1)
             delete = previous.get(j, 0) - 1
             insert = current.get(j - 1, 0) - 1
@@ -51,12 +56,23 @@ def align_local(
                 best_score = score
                 best_cell = (i, j)
         previous = current
+        if i % 64 == 0:
+            if on_cells is not None and pending_cells:
+                on_cells(pending_cells)
+                pending_cells = 0
+            if check_deadline is not None:
+                check_deadline()
+    if on_cells is not None and pending_cells:
+        on_cells(pending_cells)
+    if check_deadline is not None:
+        check_deadline()
     if best_score <= 0:
         return None
 
     i, j = best_cell
     end_i, end_j = i, j
     steps: list[tuple[str, int, int, int, int]] = []
+    trace_steps = 0
     while i > 0 and j >= 0:
         operation = trace.get((i, j), "stop")
         if operation == "stop":
@@ -72,6 +88,9 @@ def align_local(
         else:
             steps.append(("insert", i, i, j - 1, j))
             j -= 1
+        trace_steps += 1
+        if check_deadline is not None and trace_steps % 10_000 == 0:
+            check_deadline()
     start_i, start_j = i, j
     steps.reverse()
     relative = [

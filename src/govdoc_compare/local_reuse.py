@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from bisect import bisect_left, bisect_right
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import heapq
 from itertools import combinations
@@ -50,13 +51,27 @@ class ReuseRegion:
 @dataclass(frozen=True)
 class LocalReuseStats:
     selected_fingerprints: int
+    fingerprint_streams_completed: int
+    posting_keys_processed: int
     seed_pair_upper_bound: int
     context_seed_pair_upper_bound: int
     common_seed_keys: int
     common_seed_occurrences: int
     common_seed_extensions: int
     seed_pairs_emitted: int
+    stream_pairs_processed: int
+    chain_left_offsets_scanned: int
+    chain_right_offsets_scanned: int
+    chain_endpoint_candidates: int
+    chains_completed: int
     alignment_candidates: int
+    alignments_started: int
+    alignments_completed: int
+    alignment_cells: int
+    max_alignment_cells: int
+    current_alignment_cells: int
+    current_alignment_left_chars: int
+    current_alignment_right_chars: int
     accepted_regions: int
     dominated_regions: int
     overlapping_regions: int
@@ -71,123 +86,218 @@ class _Chain:
         return self.pairs[-1]
 
 
+@dataclass
+class _ChainingWork:
+    left_offsets_scanned: int = 0
+    right_offsets_scanned: int = 0
+    endpoint_candidates: int = 0
+    chains_completed: int = 0
+
+
+ProgressCallback = Callable[[str, int], None]
+ComponentTimer = Callable[[str], AbstractContextManager[None]]
+
+
 def find_reuse_regions(
     streams: Sequence[LocalStream],
     config: LocalReuseConfig,
     *,
     check_deadline: Callable[[], None] | None = None,
+    report_progress: ProgressCallback | None = None,
+    component_timer: ComponentTimer | None = None,
 ) -> tuple[tuple[ReuseRegion, ...], LocalReuseStats]:
     """Generate bounded seed pairs, chain by position, and verify local regions."""
 
     callback = check_deadline or (lambda: None)
-    fingerprints = [
-        fingerprint_text(
-            stream.text,
-            kgram_chars=config.kgram_chars,
-            window_hashes=config.window_hashes,
+    report = report_progress or (lambda _name, _value: None)
+    timer = component_timer or (lambda _name: nullcontext())
+    fingerprints: list[tuple[Fingerprint, ...]] = []
+    selected_fingerprints = 0
+    with timer("fingerprinting"):
+        for stream_index, stream in enumerate(streams, start=1):
+            values = fingerprint_text(
+                stream.text,
+                kgram_chars=config.kgram_chars,
+                window_hashes=config.window_hashes,
+                check_deadline=callback,
+            )
+            fingerprints.append(values)
+            selected_fingerprints += len(values)
+            report("selected_fingerprints", selected_fingerprints)
+            report("fingerprint_streams_completed", stream_index)
+            callback()
+
+    with timer("seed_pairing"):
+        seed_pairs, seed_stats, common_anchors = _pair_seeds(
+            streams,
+            fingerprints,
+            config,
+            callback,
+            report_progress=report,
         )
-        for stream in streams
-    ]
-    seed_pairs, seed_stats, common_anchors = _pair_seeds(
-        streams, fingerprints, config, callback
-    )
-    common_index = _index_common_anchors(common_anchors)
-    grouped: dict[tuple[int, int], list[SeedPair]] = defaultdict(list)
-    for pair in seed_pairs:
-        grouped[(pair.left.stream_index, pair.right.stream_index)].append(pair)
 
     candidates: set[tuple[int, int, int, int, int, int, int]] = set()
     common_extensions = 0
-    for stream_pair in sorted(grouped):
-        left_stream, right_stream = stream_pair
-        for original_chain in _chain_pairs(
-            grouped[stream_pair], config, callback
-        ):
-            chain, extension_count = _extend_with_common_seeds(
-                original_chain,
-                left_stream,
-                right_stream,
-                common_index,
+    stream_pairs_processed = 0
+    chaining_work = _ChainingWork()
+    with timer("seed_chaining"):
+        common_index = _index_common_anchors(common_anchors)
+        grouped: dict[tuple[int, int], list[SeedPair]] = defaultdict(list)
+        for pair in seed_pairs:
+            grouped[(pair.left.stream_index, pair.right.stream_index)].append(pair)
+        for stream_pair in sorted(grouped):
+            left_stream, right_stream = stream_pair
+            chains = _chain_pairs(
+                grouped[stream_pair],
                 config,
                 callback,
+                work=chaining_work,
+                report_progress=report,
             )
-            common_extensions += extension_count
-            if len(seed_pairs) + common_extensions > config.max_seed_pairs:
-                raise BudgetExceededError("seed pair budget exceeded")
-            first = chain.pairs[0]
-            last = chain.pairs[-1]
-            if (
-                last.left.offset + config.kgram_chars - first.left.offset
-                < config.min_match_chars
-                and len(chain.pairs) < 2
-            ):
-                continue
-            left = streams[left_stream]
-            right = streams[right_stream]
-            left_start = max(0, first.left.offset - config.max_seed_gap_chars)
-            right_start = max(0, first.right.offset - config.max_seed_gap_chars)
-            left_end = min(
-                len(left.text),
-                last.left.offset + config.kgram_chars + config.max_seed_gap_chars,
-            )
-            right_end = min(
-                len(right.text),
-                last.right.offset + config.kgram_chars + config.max_seed_gap_chars,
-            )
-            diagonal = (first.right.offset - right_start) - (
-                first.left.offset - left_start
-            )
-            candidates.add(
-                (
+            for original_chain in chains:
+                chain, extension_count = _extend_with_common_seeds(
+                    original_chain,
                     left_stream,
                     right_stream,
-                    left_start,
-                    left_end,
-                    right_start,
-                    right_end,
-                    diagonal,
+                    common_index,
+                    config,
+                    callback,
                 )
-            )
-            if len(candidates) > config.max_alignment_candidates:
-                raise BudgetExceededError("alignment candidate budget exceeded")
-    ordered_candidates = sorted(candidates)
+                common_extensions += extension_count
+                report("common_seed_extensions", common_extensions)
+                report("seed_pairs_emitted", len(seed_pairs) + common_extensions)
+                if len(seed_pairs) + common_extensions > config.max_seed_pairs:
+                    raise BudgetExceededError("seed pair budget exceeded")
+                first = chain.pairs[0]
+                last = chain.pairs[-1]
+                if (
+                    last.left.offset + config.kgram_chars - first.left.offset
+                    < config.min_match_chars
+                    and len(chain.pairs) < 2
+                ):
+                    continue
+                left = streams[left_stream]
+                right = streams[right_stream]
+                left_start = max(0, first.left.offset - config.max_seed_gap_chars)
+                right_start = max(0, first.right.offset - config.max_seed_gap_chars)
+                left_end = min(
+                    len(left.text),
+                    last.left.offset + config.kgram_chars + config.max_seed_gap_chars,
+                )
+                right_end = min(
+                    len(right.text),
+                    last.right.offset + config.kgram_chars + config.max_seed_gap_chars,
+                )
+                diagonal = (first.right.offset - right_start) - (
+                    first.left.offset - left_start
+                )
+                candidates.add(
+                    (
+                        left_stream,
+                        right_stream,
+                        left_start,
+                        left_end,
+                        right_start,
+                        right_end,
+                        diagonal,
+                    )
+                )
+                report("alignment_candidates", len(candidates))
+                if len(candidates) > config.max_alignment_candidates:
+                    raise BudgetExceededError("alignment candidate budget exceeded")
+            stream_pairs_processed += 1
+            report("stream_pairs_processed", stream_pairs_processed)
+            callback()
+        ordered_candidates = sorted(candidates)
 
     accepted: list[ReuseRegion] = []
-    for index, candidate in enumerate(ordered_candidates):
-        left_index, right_index, ls, le, rs, re, diagonal = candidate
-        left_stream = streams[left_index]
-        right_stream = streams[right_index]
-        alignment = align_local(
-            left_stream.text[ls:le],
-            right_stream.text[rs:re],
-            band_chars=config.alignment_band_chars,
-            expected_diagonal=diagonal,
-        )
-        if alignment is None:
-            continue
-        region = _to_region(left_index, right_index, ls, rs, left_stream, right_stream, alignment)
-        if (
-            min(len(region.left_text), len(region.right_text))
-            >= config.min_match_chars
-            and region.edit_ratio <= config.max_edit_ratio
-        ):
-            accepted.append(region)
-        if index % 100 == 0:
-            callback()
+    alignments_started = 0
+    alignments_completed = 0
+    alignment_cells = 0
+    max_alignment_cells = 0
+    with timer("alignment"):
+        for candidate in ordered_candidates:
+            left_index, right_index, ls, le, rs, re, diagonal = candidate
+            left_stream = streams[left_index]
+            right_stream = streams[right_index]
+            left_window = left_stream.text[ls:le]
+            right_window = right_stream.text[rs:re]
+            alignments_started += 1
+            current_cells = 0
+            report("alignments_started", alignments_started)
+            report("current_alignment_cells", 0)
+            report("current_alignment_left_chars", len(left_window))
+            report("current_alignment_right_chars", len(right_window))
 
-    deduplicated, dominated = _remove_dominated(accepted)
+            def record_cells(delta: int) -> None:
+                nonlocal alignment_cells, current_cells
+                current_cells += delta
+                alignment_cells += delta
+                report("current_alignment_cells", current_cells)
+                report("alignment_cells", alignment_cells)
+
+            alignment = align_local(
+                left_window,
+                right_window,
+                band_chars=config.alignment_band_chars,
+                expected_diagonal=diagonal,
+                check_deadline=callback,
+                on_cells=record_cells,
+            )
+            alignments_completed += 1
+            max_alignment_cells = max(max_alignment_cells, current_cells)
+            report("alignments_completed", alignments_completed)
+            report("max_alignment_cells", max_alignment_cells)
+            report("current_alignment_cells", 0)
+            report("current_alignment_left_chars", 0)
+            report("current_alignment_right_chars", 0)
+            if alignment is None:
+                continue
+            region = _to_region(
+                left_index,
+                right_index,
+                ls,
+                rs,
+                left_stream,
+                right_stream,
+                alignment,
+            )
+            if (
+                min(len(region.left_text), len(region.right_text))
+                >= config.min_match_chars
+                and region.edit_ratio <= config.max_edit_ratio
+            ):
+                accepted.append(region)
+
+    with timer("region_filtering"):
+        deduplicated, dominated = _remove_dominated(accepted)
+        overlapping = _count_overlapping_regions(deduplicated)
     stats = LocalReuseStats(
-        selected_fingerprints=sum(len(values) for values in fingerprints),
+        selected_fingerprints=selected_fingerprints,
+        fingerprint_streams_completed=len(fingerprints),
+        posting_keys_processed=seed_stats[4],
         seed_pair_upper_bound=seed_stats[0],
         context_seed_pair_upper_bound=seed_stats[1],
         common_seed_keys=seed_stats[2],
         common_seed_occurrences=seed_stats[3],
         common_seed_extensions=common_extensions,
         seed_pairs_emitted=len(seed_pairs) + common_extensions,
+        stream_pairs_processed=stream_pairs_processed,
+        chain_left_offsets_scanned=chaining_work.left_offsets_scanned,
+        chain_right_offsets_scanned=chaining_work.right_offsets_scanned,
+        chain_endpoint_candidates=chaining_work.endpoint_candidates,
+        chains_completed=chaining_work.chains_completed,
         alignment_candidates=len(ordered_candidates),
+        alignments_started=alignments_started,
+        alignments_completed=alignments_completed,
+        alignment_cells=alignment_cells,
+        max_alignment_cells=max_alignment_cells,
+        current_alignment_cells=0,
+        current_alignment_left_chars=0,
+        current_alignment_right_chars=0,
         accepted_regions=len(deduplicated),
         dominated_regions=dominated,
-        overlapping_regions=_count_overlapping_regions(deduplicated),
+        overlapping_regions=overlapping,
     )
     return tuple(deduplicated), stats
 
@@ -197,7 +307,10 @@ def _pair_seeds(
     fingerprints: Sequence[Sequence[Fingerprint]],
     config: LocalReuseConfig,
     check_deadline: Callable[[], None],
-) -> tuple[list[SeedPair], tuple[int, int, int, int], frozenset[Anchor]]:
+    *,
+    report_progress: ProgressCallback | None = None,
+) -> tuple[list[SeedPair], tuple[int, int, int, int, int], frozenset[Anchor]]:
+    report = report_progress or (lambda _name, _value: None)
     postings: dict[int, list[Anchor]] = defaultdict(list)
     for stream_index, values in enumerate(fingerprints):
         stream = streams[stream_index]
@@ -211,6 +324,7 @@ def _pair_seeds(
                     fingerprint.value,
                 )
             )
+        check_deadline()
     emitted: list[SeedPair] = []
     original_product = 0
     context_product = 0
@@ -219,46 +333,77 @@ def _pair_seeds(
     common_anchors: set[Anchor] = set()
     for key_index, value in enumerate(sorted(postings)):
         anchors = postings[value]
-        product = _pair_product(anchors)
+        product = _pair_product(anchors, check_deadline=check_deadline)
         original_product += product
         if product <= config.max_seed_pair_product_per_key:
             context_product += product
-            _emit_cross_document(anchors, emitted, config.max_seed_pairs)
+            _emit_cross_document(
+                anchors,
+                emitted,
+                config.max_seed_pairs,
+                check_deadline=check_deadline,
+                report_progress=report,
+            )
         else:
             contexts: dict[tuple[object, ...], list[Anchor]] = defaultdict(list)
-            for anchor in anchors:
+            for anchor_index, anchor in enumerate(anchors):
                 values = fingerprints[anchor.stream_index]
                 contexts[_context_key(anchor, values, config.max_seed_gap_chars)].append(anchor)
+                if anchor_index % 10_000 == 0:
+                    check_deadline()
             for context in sorted(contexts, key=repr):
                 context_anchors = contexts[context]
-                context_count = _pair_product(context_anchors)
+                context_count = _pair_product(
+                    context_anchors, check_deadline=check_deadline
+                )
                 context_product += context_count
                 if context_count <= config.max_seed_pair_product_per_key:
                     _emit_cross_document(
-                        context_anchors, emitted, config.max_seed_pairs
+                        context_anchors,
+                        emitted,
+                        config.max_seed_pairs,
+                        check_deadline=check_deadline,
+                        report_progress=report,
                     )
                 else:
                     common_keys += 1
                     common_occurrences += len(context_anchors)
                     common_anchors.update(context_anchors)
+        report("posting_keys_processed", key_index + 1)
+        report("seed_pairs_emitted", len(emitted))
         if key_index % 1_000 == 0:
             check_deadline()
     return (
         emitted,
-        (original_product, context_product, common_keys, common_occurrences),
+        (
+            original_product,
+            context_product,
+            common_keys,
+            common_occurrences,
+            len(postings),
+        ),
         frozenset(common_anchors),
     )
 
 
-def _pair_product(anchors: Sequence[Anchor]) -> int:
+def _pair_product(
+    anchors: Sequence[Anchor], *, check_deadline: Callable[[], None] | None = None
+) -> int:
     counts: dict[str, int] = defaultdict(int)
-    for anchor in anchors:
+    for index, anchor in enumerate(anchors):
         counts[anchor.document_id] += 1
+        if check_deadline is not None and index % 10_000 == 0:
+            check_deadline()
     return sum(counts[left] * counts[right] for left, right in combinations(sorted(counts), 2))
 
 
 def _emit_cross_document(
-    anchors: Sequence[Anchor], emitted: list[SeedPair], maximum: int
+    anchors: Sequence[Anchor],
+    emitted: list[SeedPair],
+    maximum: int,
+    *,
+    check_deadline: Callable[[], None] | None = None,
+    report_progress: ProgressCallback | None = None,
 ) -> None:
     by_document: dict[str, list[Anchor]] = defaultdict(list)
     for anchor in anchors:
@@ -269,6 +414,11 @@ def _emit_cross_document(
                 emitted.append(SeedPair(left, right))
                 if len(emitted) > maximum:
                     raise BudgetExceededError("seed pair budget exceeded")
+                if len(emitted) % 10_000 == 0:
+                    if report_progress is not None:
+                        report_progress("seed_pairs_emitted", len(emitted))
+                    if check_deadline is not None:
+                        check_deadline()
 
 
 def _context_key(
@@ -299,7 +449,12 @@ def _chain_pairs(
     pairs: Sequence[SeedPair],
     config: LocalReuseConfig,
     check_deadline: Callable[[], None],
+    *,
+    work: _ChainingWork | None = None,
+    report_progress: ProgressCallback | None = None,
 ) -> list[_Chain]:
+    cumulative = work or _ChainingWork()
+    report = report_progress or (lambda _name, _value: None)
     ordered = sorted(
         pairs,
         key=lambda value: (value.left.offset, value.right.offset),
@@ -321,6 +476,7 @@ def _chain_pairs(
         best: tuple[int, int] | None = None
         current_diagonal = pair.right.offset - pair.left.offset
         for previous_left in possible_lefts[left_start:left_end]:
+            cumulative.left_offsets_scanned += 1
             right_offsets = possible_rights[previous_left]
             minimum_right = max(
                 pair.right.offset - config.max_seed_gap_chars,
@@ -335,6 +491,11 @@ def _chain_pairs(
             right_start = bisect_left(right_offsets, minimum_right)
             right_end = bisect_right(right_offsets, maximum_right)
             for previous_right in right_offsets[right_start:right_end]:
+                cumulative.right_offsets_scanned += 1
+                if cumulative.right_offsets_scanned % 10_000 == 0:
+                    report("chain_left_offsets_scanned", cumulative.left_offsets_scanned)
+                    report("chain_right_offsets_scanned", cumulative.right_offsets_scanned)
+                    check_deadline()
                 gap = (
                     pair.left.offset
                     - previous_left
@@ -344,6 +505,13 @@ def _chain_pairs(
                 for chain_index in endpoints.get(
                     (previous_left, previous_right), ()
                 ):
+                    cumulative.endpoint_candidates += 1
+                    if cumulative.endpoint_candidates % 10_000 == 0:
+                        report(
+                            "chain_endpoint_candidates",
+                            cumulative.endpoint_candidates,
+                        )
+                        check_deadline()
                     candidate = (gap, chain_index)
                     if best is None or candidate < best:
                         best = candidate
@@ -361,7 +529,15 @@ def _chain_pairs(
             chain.pairs.append(pair)
         endpoints[(pair.left.offset, pair.right.offset)].add(chain_index)
         if pair_index % 1_000 == 0:
+            report("chain_left_offsets_scanned", cumulative.left_offsets_scanned)
+            report("chain_right_offsets_scanned", cumulative.right_offsets_scanned)
+            report("chain_endpoint_candidates", cumulative.endpoint_candidates)
             check_deadline()
+    cumulative.chains_completed += len(chains)
+    report("chain_left_offsets_scanned", cumulative.left_offsets_scanned)
+    report("chain_right_offsets_scanned", cumulative.right_offsets_scanned)
+    report("chain_endpoint_candidates", cumulative.endpoint_candidates)
+    report("chains_completed", cumulative.chains_completed)
     return chains
 
 
@@ -408,12 +584,14 @@ def _extend_with_common_seeds(
     lower = first.left.offset - config.max_seed_gap_chars
     upper = last.left.offset + config.max_seed_gap_chars
     additions: list[SeedPair] = []
+    left_values_scanned = 0
     for value_index, value in enumerate(sorted(left_by_value.keys() & right_by_value.keys())):
         left_values, left_offsets = left_by_value[value]
         right_values, right_offsets = right_by_value[value]
         start = bisect_left(left_offsets, lower)
         end = bisect_right(left_offsets, upper)
         for left in left_values[start:end]:
+            left_values_scanned += 1
             expected = left.offset + diagonal
             insertion = bisect_left(right_offsets, expected)
             nearby = right_values[max(0, insertion - 1) : insertion + 2]
@@ -432,6 +610,8 @@ def _extend_with_common_seeds(
                     ),
                 )
                 additions.append(SeedPair(left, right))
+            if left_values_scanned % 10_000 == 0:
+                check_deadline()
         if value_index % 1_000 == 0:
             check_deadline()
 

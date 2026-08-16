@@ -1,6 +1,7 @@
 # 两套文书匹配算法怎样共存
 
-> **更新触发点。** 修改结构预处理、任一算法的匹配语义、分组、schema v4、运行目录或预算执行机制时，
+> **更新触发点。** 修改结构预处理、任一算法的匹配语义、分组、schema v4、运行目录、预算执行机制或
+> 性能诊断口径时，
 > 必须在同一变更中更新本文；参数和表结构以代码与测试为权威。
 
 同一批文书现在可以回答两类不同问题：`structured-simhash` 判断完整段落或表格行是否相似，
@@ -30,7 +31,8 @@ flowchart LR
 
 公共外壳负责输入安全、资源预算、原子发布、匿名 manifest 和 source block 存储。算法参数使用 tagged config
 分开校验；一次运行只接收一个 config。成功结果只进入与算法同名的父目录，失败时删除文本数据库和临时边，
-只留下不含原文的 `failure.json`。
+只留下不含原文的 `failure.json`。失败 schema v3 还保存白名单子阶段耗时、匿名累计工作量和峰值 RSS，不能
+保存路径、文本、单条 seed、chain 或 alignment 窗口。
 
 ## 2. 共用结构预处理
 
@@ -91,6 +93,17 @@ Smith-Waterman 局部编辑对齐；区间长度和编辑比例同时通过后�
 `edit_ratio`，同时记录编辑数、两端长度、相同字符数和 coverage。算法 validator 检查操作连续性、文本语义、
 编辑数和比例；浏览器只渲染这些规范操作，不重新运行另一套 diff。
 
+### 4.4 性能成本怎样解释
+
+local-reuse 将 matching 记录为 `stream_building`、`fingerprinting`、`seed_pairing`、`seed_chaining`、
+`alignment` 和 `region_filtering` 六个互不重叠的墙钟子阶段。alignment candidate 数只表示窗口数量，不能代表
+实际动态规划工作量：每个窗口访问的格子数还取决于左右窗口长度、预期 diagonal 和 band 宽度。
+
+运行因此累计 `alignment_cells`，并记录已开始/完成候选、最大单候选格子数和超时时当前候选的窗口长度。
+chaining 同时记录扫描的左右 offset 和实际 endpoint candidate。数量预算回答“是否越过研究包络”，这些
+工作量计数回答“预算以内为什么仍然慢”，二者不能互相替代。2026-08-16 的真实诊断结果见
+`../reference/local-reuse-performance-diagnostics-2026-08-16.md`。
+
 ## 5. schema v4 和分组不变量
 
 v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 unit 和变长局部区间。
@@ -126,3 +139,6 @@ experiments/results/
 两条路线当前都只是研究候选。SimHash 适合完整结构单元的相似关系；局部复用适合跨段落复制、局部增删改的
 证据定位。Winnowing 不保证召回深度改写、密集 OCR 错误或完全 common-seed 区间。未完成律师双轴标注前，
 运行成功和候选数量不能解释为“精度更高”或“应替换另一算法”。
+
+批量 benchmark 中一个运行失败后会继续尝试已选择的其他算法和用例，全部结束后只要存在失败就返回非零。
+失败记录不是空结果，也不能与完成运行形成可切换 sibling。

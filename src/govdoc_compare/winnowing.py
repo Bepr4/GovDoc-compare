@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 
 
@@ -16,7 +17,12 @@ class Fingerprint:
     offset: int
 
 
-def rolling_hashes(text: str, kgram_chars: int) -> tuple[int, ...]:
+def rolling_hashes(
+    text: str,
+    kgram_chars: int,
+    *,
+    check_deadline: Callable[[], None] | None = None,
+) -> tuple[int, ...]:
     if kgram_chars < 1:
         raise ValueError("kgram_chars must be positive")
     if len(text) < kgram_chars:
@@ -32,15 +38,23 @@ def rolling_hashes(text: str, kgram_chars: int) -> tuple[int, ...]:
         value = (value - outgoing * power) & _MASK_64
         value = ((value * _BASE) + incoming) & _MASK_64
         result.append(value)
+        if check_deadline is not None and offset % 10_000 == 0:
+            check_deadline()
     return tuple(result)
 
 
 def fingerprint_text(
-    text: str, *, kgram_chars: int, window_hashes: int
+    text: str,
+    *,
+    kgram_chars: int,
+    window_hashes: int,
+    check_deadline: Callable[[], None] | None = None,
 ) -> tuple[Fingerprint, ...]:
     """Select the right-most minimum in every rolling window, once per position."""
 
-    hashes = rolling_hashes(text, kgram_chars)
+    hashes = rolling_hashes(
+        text, kgram_chars, check_deadline=check_deadline
+    )
     if not hashes:
         return ()
     if len(hashes) < window_hashes:
@@ -61,4 +75,6 @@ def fingerprint_text(
             if offset != last_offset:
                 selected.append(Fingerprint(hashes[offset], offset))
                 last_offset = offset
+        if check_deadline is not None and index % 10_000 == 0:
+            check_deadline()
     return tuple(selected)
