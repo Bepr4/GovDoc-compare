@@ -89,6 +89,10 @@ Smith-Waterman 局部编辑对齐；区间长度和编辑比例同时通过后�
 会被去重；保留下来的结果若在任一侧仍与其他结果相交，manifest 以 `overlapping_regions` 记录涉及的结果数，
 不把它们误当成互斥区间。
 
+对齐器只保留前一行和当前行的连续分数数组，每个 band 格子的回溯方向用一个字节保存。这是对原有
+Python dict 分数行和字符串回溯表的等价存储优化；评分、`diag > delete > insert > stop` 的 tie-break、
+最优结束格子和规范 alignment ops 都不变。
+
 对齐产生连续覆盖两端 item 文本的 `equal/replace/insert/delete` 操作。主要 metric 是方向为 `lower` 的
 `edit_ratio`，同时记录编辑数、两端长度、相同字符数和 coverage。算法 validator 检查操作连续性、文本语义、
 编辑数和比例；浏览器只渲染这些规范操作，不重新运行另一套 diff。
@@ -102,7 +106,8 @@ local-reuse 将 matching 记录为 `stream_building`、`fingerprinting`、`seed_
 运行因此累计 `alignment_cells`，并记录已开始/完成候选、最大单候选格子数和超时时当前候选的窗口长度。
 chaining 同时记录扫描的左右 offset 和实际 endpoint candidate。数量预算回答“是否越过研究包络”，这些
 工作量计数回答“预算以内为什么仍然慢”，二者不能互相替代。2026-08-16 的真实诊断结果见
-`../reference/local-reuse-performance-diagnostics-2026-08-16.md`。
+`../reference/local-reuse-performance-diagnostics-2026-08-16.md`。同日的第二轮等价存储优化将对齐器单核吞吐提高约
+7 倍，但 `001/003/007` 的总 DP 工作量仍然超过 300 秒包络，不能因工程常数下降而省略工作量边界。
 
 ## 5. schema v4 和分组不变量
 

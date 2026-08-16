@@ -32,34 +32,69 @@ def align_local(
 
     if not left or not right or band_chars <= 0:
         return None
-    previous: dict[int, int] = {}
-    trace: dict[tuple[int, int], str] = {}
+    diagonal_operation = 1
+    delete_operation = 2
+    insert_operation = 3
+    previous_start = 0
+    previous_scores: list[int] = []
+    trace_starts = [0]
+    trace_rows = [bytearray()]
     best_score = 0
     best_cell = (0, 0)
     pending_cells = 0
     for i in range(1, len(left) + 1):
-        current: dict[int, int] = {}
         center = i + expected_diagonal
         start = max(1, center - band_chars)
         end = min(len(right), center + band_chars)
-        for j in range(start, end + 1):
-            pending_cells += 1
-            diagonal = previous.get(j - 1, 0) + (2 if left[i - 1] == right[j - 1] else -1)
-            delete = previous.get(j, 0) - 1
-            insert = current.get(j - 1, 0) - 1
-            choices = ((diagonal, "diag"), (delete, "delete"), (insert, "insert"), (0, "stop"))
-            score, operation = max(choices, key=lambda value: (value[0], -_priority(value[1])))
-            current[j] = score
+        width = max(0, end - start + 1)
+        current_scores = [0] * width
+        current_trace = bytearray(width)
+        pending_cells += width
+        previous_width = len(previous_scores)
+        diagonal_index = start - 1 - previous_start
+        left_char = left[i - 1]
+        for column in range(width):
+            j = start + column
+            diagonal_base = (
+                previous_scores[diagonal_index]
+                if 0 <= diagonal_index < previous_width
+                else 0
+            )
+            delete_index = diagonal_index + 1
+            delete_base = (
+                previous_scores[delete_index]
+                if 0 <= delete_index < previous_width
+                else 0
+            )
+            diagonal = diagonal_base + (2 if left_char == right[j - 1] else -1)
+            delete = delete_base - 1
+            insert = current_scores[column - 1] - 1 if column else -1
+            score = diagonal
+            operation = diagonal_operation
+            if delete > score:
+                score = delete
+                operation = delete_operation
+            if insert > score:
+                score = insert
+                operation = insert_operation
+            if score <= 0:
+                score = 0
+                operation = 0
+            current_scores[column] = score
             if score > 0:
-                trace[(i, j)] = operation
+                current_trace[column] = operation
             if score > best_score or (score == best_score and score > 0 and (i, j) < best_cell):
                 best_score = score
                 best_cell = (i, j)
-        previous = current
+            diagonal_index += 1
+        previous_start = start
+        previous_scores = current_scores
+        trace_starts.append(start)
+        trace_rows.append(current_trace)
         if i % 64 == 0:
             if on_cells is not None and pending_cells:
                 on_cells(pending_cells)
-                pending_cells = 0
+            pending_cells = 0
             if check_deadline is not None:
                 check_deadline()
     if on_cells is not None and pending_cells:
@@ -74,15 +109,18 @@ def align_local(
     steps: list[tuple[str, int, int, int, int]] = []
     trace_steps = 0
     while i > 0 and j >= 0:
-        operation = trace.get((i, j), "stop")
-        if operation == "stop":
+        row_start = trace_starts[i]
+        column = j - row_start
+        row = trace_rows[i]
+        operation = row[column] if 0 <= column < len(row) else 0
+        if operation == 0:
             break
-        if operation == "diag":
+        if operation == diagonal_operation:
             op = "equal" if left[i - 1] == right[j - 1] else "replace"
             steps.append((op, i - 1, i, j - 1, j))
             i -= 1
             j -= 1
-        elif operation == "delete":
+        elif operation == delete_operation:
             steps.append(("delete", i - 1, i, j, j))
             i -= 1
         else:
@@ -113,10 +151,6 @@ def align_local(
         edit_ratio=edits / aligned,
         ops=ops,
     )
-
-
-def _priority(operation: str) -> int:
-    return {"diag": 0, "delete": 1, "insert": 2, "stop": 3}[operation]
 
 
 def _coalesce(

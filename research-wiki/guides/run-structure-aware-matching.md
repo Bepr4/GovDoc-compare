@@ -126,6 +126,11 @@ local-reuse 成功 manifest 和失败 schema v3 都会保存匿名 `component_se
 参数得到的首轮诊断与计数口径见
 `../reference/local-reuse-performance-diagnostics-2026-08-16.md`。
 
+同日的第二轮等价存储优化沿用上述参数和单进程、单线程、300 秒条件。`004-2` 和 `006-3`
+分别在 22.99 秒和 22.94 秒完成，规范数据库与优化前逐表一致。`005-3` 在 177.15 秒内完成
+matching，但结果字节预算超限；`001-2`、`003-10` 和 `007-4` 仍超时。这些是单次实验事实，不是
+性能保证；完整子阶段和工作量见上述 reference。
+
 首轮三个 `structured-simhash` 结果预算失败的根因是：v4 在删除未成组 item 后没有压实 SQLite，物理文件仍
 包含 freelist 空闲页，而预算按整个文件大小计算。发布流程增加 `VACUUM` 后，使用相同算法参数、300 秒时间
 预算和 7 倍结果预算，以 `--output-prefix compact-retry` 各重跑一次：
