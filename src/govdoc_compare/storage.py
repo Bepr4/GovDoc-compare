@@ -1,4 +1,4 @@
-"""SQLite single-source result storage and paged reads."""
+"""Algorithm-neutral SQLite schema v4 and bounded read access."""
 
 from __future__ import annotations
 
@@ -9,17 +9,21 @@ import sqlite3
 from typing import Any
 
 from govdoc_compare.errors import ResultInvariantError
-from govdoc_compare.models import EvidenceEdge, SourceSpan
-from govdoc_compare.simhash import (
-    fingerprint_from_blob,
-    fingerprint_to_blob,
-    hamming_distance,
+from govdoc_compare.models import (
+    AlignmentOp,
+    EvidenceEdge,
+    EvidenceRecord,
+    SourceSpan,
 )
 
 
-SCHEMA_VERSION = 3
-SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3)
+SCHEMA_VERSION = 4
+SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3, 4)
 VIEW_PREVIEW_CHARS = 200
+_METRIC_LABELS = {
+    "simhash_hamming": "SimHash Hamming",
+    "edit_ratio": "编辑比例",
+}
 
 
 _SCHEMA = """
@@ -42,8 +46,8 @@ CREATE TABLE source_blocks (
     document_id TEXT NOT NULL REFERENCES documents(document_id),
     source_block_index INTEGER NOT NULL,
     block_kind TEXT NOT NULL CHECK(block_kind IN (
-        'prose', 'html_table', 'html_table_recovered', 'pipe_table', 'layout_noise',
-        'non_content', 'table_parse_failed'
+        'prose', 'html_table', 'html_table_recovered', 'pipe_table',
+        'layout_noise', 'non_content', 'table_parse_failed'
     )),
     raw_markdown_string_id INTEGER NOT NULL REFERENCES strings(string_id),
     source_start INTEGER NOT NULL,
@@ -51,73 +55,92 @@ CREATE TABLE source_blocks (
     UNIQUE(document_id, source_block_index),
     CHECK(source_start < source_end)
 ) WITHOUT ROWID;
+CREATE TABLE match_items (
+    item_id INTEGER PRIMARY KEY,
+    item_kind TEXT NOT NULL CHECK(item_kind IN ('structured_unit', 'aligned_region')),
+    display_string_id INTEGER NOT NULL REFERENCES strings(string_id),
+    canonical_string_id INTEGER NOT NULL UNIQUE REFERENCES strings(string_id)
+);
 CREATE TABLE occurrences (
     occurrence_id INTEGER PRIMARY KEY,
-    block_id TEXT NOT NULL UNIQUE,
+    item_id INTEGER NOT NULL REFERENCES match_items(item_id),
     document_id TEXT NOT NULL REFERENCES documents(document_id),
-    block_index INTEGER NOT NULL,
-    source_block_id TEXT NOT NULL REFERENCES source_blocks(source_block_id),
-    source_unit_index INTEGER NOT NULL,
-    unit_kind TEXT NOT NULL CHECK(unit_kind IN ('prose', 'table_row')),
-    display_string_id INTEGER NOT NULL REFERENCES strings(string_id),
-    canonical_string_id INTEGER NOT NULL REFERENCES strings(string_id),
-    UNIQUE(document_id, block_index),
-    UNIQUE(source_block_id, source_unit_index)
+    occurrence_index INTEGER NOT NULL,
+    block_id TEXT,
+    block_index INTEGER,
+    source_block_id TEXT REFERENCES source_blocks(source_block_id),
+    source_unit_index INTEGER,
+    unit_kind TEXT NOT NULL CHECK(unit_kind IN ('prose', 'table_row', 'aligned_region')),
+    UNIQUE(item_id, document_id, occurrence_index),
+    UNIQUE(block_id)
 );
 CREATE TABLE occurrence_spans (
     occurrence_id INTEGER NOT NULL REFERENCES occurrences(occurrence_id),
     ordinal INTEGER NOT NULL,
+    source_block_id TEXT NOT NULL REFERENCES source_blocks(source_block_id),
     source_start INTEGER NOT NULL,
     source_end INTEGER NOT NULL,
     PRIMARY KEY(occurrence_id, ordinal),
     CHECK(source_start < source_end)
 ) WITHOUT ROWID;
-CREATE TABLE exact_groups (
+CREATE TABLE match_groups (
     group_id TEXT PRIMARY KEY,
-    canonical_string_id INTEGER NOT NULL UNIQUE REFERENCES strings(string_id)
+    category TEXT NOT NULL CHECK(category IN ('exact', 'similar')),
+    representative_item_id INTEGER NOT NULL REFERENCES match_items(item_id)
 );
-CREATE TABLE exact_group_occurrences (
-    group_id TEXT NOT NULL REFERENCES exact_groups(group_id),
-    occurrence_id INTEGER NOT NULL REFERENCES occurrences(occurrence_id),
-    PRIMARY KEY(group_id, occurrence_id)
-) WITHOUT ROWID;
-CREATE TABLE fingerprints (
-    canonical_string_id INTEGER PRIMARY KEY REFERENCES strings(string_id),
-    simhash64 BLOB NOT NULL CHECK(length(simhash64) = 8)
-);
-CREATE TABLE similar_groups (
-    group_id TEXT PRIMARY KEY,
-    representative_string_id INTEGER NOT NULL REFERENCES strings(string_id)
-);
-CREATE TABLE similar_group_members (
-    group_id TEXT NOT NULL REFERENCES similar_groups(group_id),
-    canonical_string_id INTEGER NOT NULL REFERENCES strings(string_id),
-    PRIMARY KEY(group_id, canonical_string_id),
-    UNIQUE(canonical_string_id)
+CREATE TABLE group_members (
+    group_id TEXT NOT NULL REFERENCES match_groups(group_id),
+    item_id INTEGER NOT NULL REFERENCES match_items(item_id),
+    PRIMARY KEY(group_id, item_id),
+    UNIQUE(item_id)
 ) WITHOUT ROWID;
 CREATE TABLE evidence_edges (
     edge_id INTEGER PRIMARY KEY,
-    left_string_id INTEGER NOT NULL REFERENCES strings(string_id),
-    right_string_id INTEGER NOT NULL REFERENCES strings(string_id),
-    metric TEXT NOT NULL,
-    distance INTEGER NOT NULL,
-    threshold INTEGER NOT NULL,
-    UNIQUE(left_string_id, right_string_id),
-    CHECK(left_string_id < right_string_id)
+    left_item_id INTEGER NOT NULL REFERENCES match_items(item_id),
+    right_item_id INTEGER NOT NULL REFERENCES match_items(item_id),
+    verifier TEXT NOT NULL,
+    primary_metric TEXT NOT NULL,
+    primary_value REAL NOT NULL,
+    threshold REAL NOT NULL,
+    score_direction TEXT NOT NULL CHECK(score_direction IN ('lower', 'higher')),
+    UNIQUE(left_item_id, right_item_id, verifier),
+    CHECK(left_item_id < right_item_id)
 );
-CREATE TABLE similar_group_evidence (
-    group_id TEXT NOT NULL REFERENCES similar_groups(group_id),
+CREATE TABLE edge_metrics (
+    edge_id INTEGER NOT NULL REFERENCES evidence_edges(edge_id),
+    metric TEXT NOT NULL,
+    value REAL NOT NULL,
+    PRIMARY KEY(edge_id, metric)
+) WITHOUT ROWID;
+CREATE TABLE group_evidence (
+    group_id TEXT NOT NULL REFERENCES match_groups(group_id),
     edge_id INTEGER NOT NULL REFERENCES evidence_edges(edge_id),
     PRIMARY KEY(group_id, edge_id)
 ) WITHOUT ROWID;
-CREATE INDEX occurrences_by_canonical ON occurrences(canonical_string_id, document_id);
-CREATE INDEX exact_occurrences_by_occurrence ON exact_group_occurrences(occurrence_id);
-CREATE INDEX evidence_by_right ON evidence_edges(right_string_id, left_string_id);
+CREATE TABLE alignment_ops (
+    edge_id INTEGER NOT NULL REFERENCES evidence_edges(edge_id),
+    ordinal INTEGER NOT NULL,
+    op TEXT NOT NULL CHECK(op IN ('equal', 'replace', 'insert', 'delete')),
+    left_start INTEGER NOT NULL,
+    left_end INTEGER NOT NULL,
+    right_start INTEGER NOT NULL,
+    right_end INTEGER NOT NULL,
+    PRIMARY KEY(edge_id, ordinal),
+    CHECK(left_start <= left_end),
+    CHECK(right_start <= right_end)
+) WITHOUT ROWID;
+CREATE INDEX source_blocks_by_document
+    ON source_blocks(document_id, source_block_index);
+CREATE INDEX occurrences_by_item ON occurrences(item_id, document_id);
+CREATE INDEX occurrences_by_document ON occurrences(document_id, occurrence_index);
+CREATE INDEX occurrence_spans_by_block ON occurrence_spans(source_block_id);
+CREATE INDEX groups_by_category ON match_groups(category, group_id);
+CREATE INDEX evidence_by_right ON evidence_edges(right_item_id, left_item_id);
 """
 
 
 class ResultStorage:
-    """Transactional writer for one result database."""
+    """Transactional schema-v4 writer for one result database."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -127,6 +150,9 @@ class ResultStorage:
         self.connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self.connection.executescript(_SCHEMA)
         self._string_ids: dict[str, int] = {}
+        self._item_by_canonical: dict[int, int] = {}
+        self._fingerprints: dict[int, int] = {}
+        self._compatibility_errors: list[str] = []
 
     def insert_document(
         self,
@@ -141,13 +167,17 @@ class ResultStorage:
             (document_id, ordinal, sha256, byte_size, codepoint_count),
         )
 
-    def intern_string(self, text: str, sha256: str) -> int:
+    def intern_string(self, text: str, sha256: str | None = None) -> int:
         known = self._string_ids.get(text)
         if known is not None:
             return known
+        digest = hashlib.sha256(text.encode("utf-8")).digest()
+        if sha256 is not None and bytes.fromhex(sha256) != digest:
+            raise ResultInvariantError("provided string digest is invalid")
         cursor = self.connection.execute(
-            "INSERT INTO strings(text, char_length, utf8_length, sha256) VALUES (?, ?, ?, ?)",
-            (text, len(text), len(text.encode("utf-8")), bytes.fromhex(sha256)),
+            """INSERT INTO strings(text, char_length, utf8_length, sha256)
+            VALUES (?, ?, ?, ?)""",
+            (text, len(text), len(text.encode("utf-8")), digest),
         )
         string_id = int(cursor.lastrowid)
         self._string_ids[text] = string_id
@@ -180,6 +210,74 @@ class ResultStorage:
             ),
         )
 
+    def insert_match_item(
+        self,
+        *,
+        item_kind: str,
+        display_text: str,
+        canonical_text: str,
+    ) -> int:
+        display_id = self.intern_string(display_text)
+        canonical_id = self.intern_string(canonical_text)
+        known = self._item_by_canonical.get(canonical_id)
+        if known is not None:
+            row = self.connection.execute(
+                "SELECT item_kind FROM match_items WHERE item_id = ?", (known,)
+            ).fetchone()
+            if row is None or str(row[0]) != item_kind:
+                raise ResultInvariantError("canonical item kind is inconsistent")
+            return known
+        cursor = self.connection.execute(
+            """INSERT INTO match_items(
+                item_kind, display_string_id, canonical_string_id
+            ) VALUES (?, ?, ?)""",
+            (item_kind, display_id, canonical_id),
+        )
+        item_id = int(cursor.lastrowid)
+        self._item_by_canonical[canonical_id] = item_id
+        return item_id
+
+    def insert_item_occurrence(
+        self,
+        *,
+        item_id: int,
+        document_id: str,
+        occurrence_index: int,
+        unit_kind: str,
+        source_spans: Sequence[tuple[str, SourceSpan]],
+        block_id: str | None = None,
+        block_index: int | None = None,
+        source_block_id: str | None = None,
+        source_unit_index: int | None = None,
+    ) -> int:
+        if not source_spans:
+            raise ResultInvariantError("occurrence requires source provenance")
+        cursor = self.connection.execute(
+            """INSERT INTO occurrences(
+                item_id, document_id, occurrence_index, block_id, block_index,
+                source_block_id, source_unit_index, unit_kind
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                item_id,
+                document_id,
+                occurrence_index,
+                block_id,
+                block_index,
+                source_block_id,
+                source_unit_index,
+                unit_kind,
+            ),
+        )
+        occurrence_id = int(cursor.lastrowid)
+        self.connection.executemany(
+            "INSERT INTO occurrence_spans VALUES (?, ?, ?, ?, ?)",
+            [
+                (occurrence_id, ordinal, span_block_id, span.start, span.end)
+                for ordinal, (span_block_id, span) in enumerate(source_spans)
+            ],
+        )
+        return occurrence_id
+
     def insert_occurrence(
         self,
         *,
@@ -193,52 +291,134 @@ class ResultStorage:
         canonical_string_id: int,
         source_spans: Sequence[SourceSpan],
     ) -> int:
+        """Compatibility helper for callers that still construct string ids."""
+
+        item_id = self._ensure_item_for_string_ids(
+            display_string_id, canonical_string_id, "structured_unit"
+        )
+        return self.insert_item_occurrence(
+            item_id=item_id,
+            document_id=document_id,
+            occurrence_index=block_index,
+            block_id=block_id,
+            block_index=block_index,
+            source_block_id=source_block_id,
+            source_unit_index=source_unit_index,
+            unit_kind=unit_kind,
+            source_spans=[(source_block_id, span) for span in source_spans],
+        )
+
+    def _ensure_item_for_string_ids(
+        self, display_string_id: int, canonical_string_id: int, item_kind: str
+    ) -> int:
+        known = self._item_by_canonical.get(canonical_string_id)
+        if known is not None:
+            return known
         cursor = self.connection.execute(
-            """INSERT INTO occurrences(
-                block_id, document_id, block_index, source_block_id,
-                source_unit_index, unit_kind, display_string_id, canonical_string_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                block_id,
-                document_id,
-                block_index,
-                source_block_id,
-                source_unit_index,
-                unit_kind,
-                display_string_id,
-                canonical_string_id,
-            ),
+            """INSERT INTO match_items(
+                item_kind, display_string_id, canonical_string_id
+            ) VALUES (?, ?, ?)""",
+            (item_kind, display_string_id, canonical_string_id),
         )
-        occurrence_id = int(cursor.lastrowid)
+        item_id = int(cursor.lastrowid)
+        self._item_by_canonical[canonical_string_id] = item_id
+        return item_id
+
+    def insert_group(
+        self,
+        *,
+        group_id: str,
+        category: str,
+        representative_item_id: int,
+        member_item_ids: Sequence[int],
+        evidence: Sequence[EvidenceRecord] = (),
+    ) -> None:
+        self.connection.execute(
+            "INSERT INTO match_groups VALUES (?, ?, ?)",
+            (group_id, category, representative_item_id),
+        )
         self.connection.executemany(
-            "INSERT INTO occurrence_spans VALUES (?, ?, ?, ?)",
-            [
-                (occurrence_id, ordinal, span.start, span.end)
-                for ordinal, span in enumerate(source_spans)
-            ],
+            "INSERT INTO group_members VALUES (?, ?)",
+            [(group_id, item_id) for item_id in member_item_ids],
         )
-        return occurrence_id
+        for record in evidence:
+            left_id, right_id = sorted((record.left_item_id, record.right_item_id))
+            cursor = self.connection.execute(
+                """INSERT INTO evidence_edges(
+                    left_item_id, right_item_id, verifier, primary_metric,
+                    primary_value, threshold, score_direction
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    left_id,
+                    right_id,
+                    record.verifier,
+                    record.primary_metric,
+                    record.primary_value,
+                    record.threshold,
+                    record.score_direction,
+                ),
+            )
+            edge_id = int(cursor.lastrowid)
+            metrics = dict(record.metrics)
+            metrics.setdefault(record.primary_metric, record.primary_value)
+            self.connection.executemany(
+                "INSERT INTO edge_metrics VALUES (?, ?, ?)",
+                [(edge_id, metric, value) for metric, value in sorted(metrics.items())],
+            )
+            self.connection.execute(
+                "INSERT INTO group_evidence VALUES (?, ?)", (group_id, edge_id)
+            )
+            self.connection.executemany(
+                """INSERT INTO alignment_ops(
+                    edge_id, ordinal, op, left_start, left_end,
+                    right_start, right_end
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        edge_id,
+                        ordinal,
+                        op.op,
+                        op.left_start,
+                        op.left_end,
+                        op.right_start,
+                        op.right_end,
+                    )
+                    for ordinal, op in enumerate(record.alignment_ops)
+                ],
+            )
 
     def insert_exact_group(
         self,
         group_id: str,
         canonical_string_id: int,
-        occurrence_ids: Sequence[int],
+        occurrence_ids: Sequence[int] | None = None,
     ) -> None:
-        self.connection.execute(
-            "INSERT INTO exact_groups VALUES (?, ?)",
-            (group_id, canonical_string_id),
-        )
-        self.connection.executemany(
-            "INSERT INTO exact_group_occurrences VALUES (?, ?)",
-            [(group_id, occurrence_id) for occurrence_id in occurrence_ids],
+        item_id = self._item_by_canonical.get(canonical_string_id, canonical_string_id)
+        if occurrence_ids is not None:
+            actual = {
+                int(row[0])
+                for row in self.connection.execute(
+                    "SELECT occurrence_id FROM occurrences WHERE item_id = ?", (item_id,)
+                )
+            }
+            if set(occurrence_ids) != actual:
+                self._compatibility_errors.append(
+                    "exact group contains unrelated occurrence"
+                )
+        self.insert_group(
+            group_id=group_id,
+            category="exact",
+            representative_item_id=item_id,
+            member_item_ids=(item_id,),
         )
 
     def insert_fingerprint(self, canonical_string_id: int, fingerprint: int) -> None:
-        self.connection.execute(
-            "INSERT INTO fingerprints VALUES (?, ?)",
-            (canonical_string_id, fingerprint_to_blob(fingerprint)),
-        )
+        item_id = self._item_by_canonical.get(canonical_string_id)
+        if item_id is None:
+            item_id = self._ensure_item_for_string_ids(
+                canonical_string_id, canonical_string_id, "structured_unit"
+            )
+        self._fingerprints[item_id] = fingerprint
 
     def insert_similar_group(
         self,
@@ -249,62 +429,101 @@ class ResultStorage:
         evidence_edges: Sequence[EvidenceEdge],
         threshold: int,
     ) -> None:
-        self.connection.execute(
-            "INSERT INTO similar_groups VALUES (?, ?)",
-            (group_id, representative_string_id),
+        representative = self._item_by_canonical.get(
+            representative_string_id, representative_string_id
         )
-        self.connection.executemany(
-            "INSERT INTO similar_group_members VALUES (?, ?)",
-            [(group_id, string_id) for string_id in member_string_ids],
+        members = tuple(
+            self._item_by_canonical.get(value, value) for value in member_string_ids
         )
+        records = []
         for edge in evidence_edges:
-            cursor = self.connection.execute(
-                """INSERT INTO evidence_edges(
-                    left_string_id, right_string_id, metric, distance, threshold
-                ) VALUES (?, ?, 'simhash_hamming', ?, ?)""",
-                (edge.left_string_id, edge.right_string_id, edge.distance, threshold),
+            left = self._item_by_canonical.get(edge.left_string_id, edge.left_string_id)
+            right = self._item_by_canonical.get(edge.right_string_id, edge.right_string_id)
+            records.append(
+                EvidenceRecord(
+                    left_item_id=left,
+                    right_item_id=right,
+                    verifier="simhash-v1",
+                    primary_metric="simhash_hamming",
+                    primary_value=float(edge.distance),
+                    threshold=float(threshold),
+                    score_direction="lower",
+                )
             )
-            self.connection.execute(
-                "INSERT INTO similar_group_evidence VALUES (?, ?)",
-                (group_id, int(cursor.lastrowid)),
-            )
+        self.insert_group(
+            group_id=group_id,
+            category="similar",
+            representative_item_id=representative,
+            member_item_ids=members,
+            evidence=records,
+        )
 
     def commit(self) -> None:
         self.connection.commit()
 
-    def validate(self) -> None:
+    def prune_ungrouped_items(self) -> int:
+        """Remove calculation-only items before the normative result is validated."""
+
+        item_ids = [
+            int(row[0])
+            for row in self.connection.execute(
+                """SELECT item_id FROM match_items i WHERE NOT EXISTS (
+                    SELECT 1 FROM group_members m WHERE m.item_id = i.item_id
+                )"""
+            )
+        ]
+        if not item_ids:
+            return 0
+        placeholders = ",".join("?" for _ in item_ids)
+        occurrence_ids = [
+            int(row[0])
+            for row in self.connection.execute(
+                f"SELECT occurrence_id FROM occurrences WHERE item_id IN ({placeholders})",
+                item_ids,
+            )
+        ]
+        if occurrence_ids:
+            occurrence_placeholders = ",".join("?" for _ in occurrence_ids)
+            self.connection.execute(
+                f"DELETE FROM occurrence_spans WHERE occurrence_id IN ({occurrence_placeholders})",
+                occurrence_ids,
+            )
+        self.connection.execute(
+            f"DELETE FROM occurrences WHERE item_id IN ({placeholders})", item_ids
+        )
+        self.connection.execute(
+            f"DELETE FROM match_items WHERE item_id IN ({placeholders})", item_ids
+        )
+        return len(item_ids)
+
+    def validate_common(self) -> None:
         self.connection.commit()
-        integrity = self.connection.execute("PRAGMA integrity_check").fetchone()
-        if integrity != ("ok",):
+        if self._compatibility_errors:
+            raise ResultInvariantError(self._compatibility_errors[0])
+        if self.connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
             raise ResultInvariantError("SQLite integrity_check failed")
-        foreign_keys = self.connection.execute("PRAGMA foreign_key_check").fetchall()
-        if foreign_keys:
+        if self.connection.execute("PRAGMA foreign_key_check").fetchall():
             raise ResultInvariantError("SQLite foreign key check failed")
 
-        string_rows = self.connection.execute(
+        for text, char_length, utf8_length, digest in self.connection.execute(
             "SELECT text, char_length, utf8_length, sha256 FROM strings"
-        )
-        if any(
-            int(char_length) != len(text)
-            or int(utf8_length) != len(text.encode("utf-8"))
-            or bytes(sha256) != hashlib.sha256(text.encode("utf-8")).digest()
-            for text, char_length, utf8_length, sha256 in string_rows
         ):
-            raise ResultInvariantError("string metadata is invalid")
+            if (
+                int(char_length) != len(text)
+                or int(utf8_length) != len(text.encode("utf-8"))
+                or bytes(digest) != hashlib.sha256(text.encode("utf-8")).digest()
+            ):
+                raise ResultInvariantError("string metadata is invalid")
 
-        invalid_source_blocks = self.connection.execute(
+        invalid_blocks = self.connection.execute(
             """SELECT COUNT(*) FROM source_blocks sb
             JOIN documents d ON d.document_id = sb.document_id
             JOIN strings raw ON raw.string_id = sb.raw_markdown_string_id
             WHERE sb.source_start < 0 OR sb.source_end > d.codepoint_count
-               OR raw.char_length != sb.source_end - sb.source_start
-               OR EXISTS (
-                    SELECT 1 FROM source_blocks previous
-                    WHERE previous.document_id = sb.document_id
-                      AND previous.source_block_index = sb.source_block_index - 1
-                      AND previous.source_end > sb.source_start
-               )"""
+               OR raw.char_length != sb.source_end - sb.source_start"""
         ).fetchone()[0]
+        if invalid_blocks:
+            raise ResultInvariantError("source block is invalid")
         malformed_source_sequences = self.connection.execute(
             """SELECT COUNT(*) FROM (
                 SELECT document_id, COUNT(*) AS block_count,
@@ -315,14 +534,22 @@ class ResultStorage:
             WHERE blocks.first_index != 0
                OR blocks.last_index != blocks.block_count - 1"""
         ).fetchone()[0]
-        if invalid_source_blocks or malformed_source_sequences:
-            raise ResultInvariantError("source block is invalid")
+        overlapping_source_blocks = self.connection.execute(
+            """SELECT COUNT(*) FROM source_blocks current
+            JOIN source_blocks previous
+              ON previous.document_id = current.document_id
+             AND previous.source_block_index = current.source_block_index - 1
+            WHERE previous.source_end > current.source_start"""
+        ).fetchone()[0]
+        if malformed_source_sequences or overlapping_source_blocks:
+            raise ResultInvariantError("source block sequence is invalid")
 
         invalid_spans = self.connection.execute(
             """SELECT COUNT(*) FROM occurrence_spans sp
             JOIN occurrences o ON o.occurrence_id = sp.occurrence_id
-            JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
-            WHERE sp.source_start < sb.source_start OR sp.source_end > sb.source_end
+            JOIN source_blocks sb ON sb.source_block_id = sp.source_block_id
+            WHERE sb.document_id != o.document_id
+               OR sp.source_start < sb.source_start OR sp.source_end > sb.source_end
                OR EXISTS (
                     SELECT 1 FROM occurrence_spans previous
                     WHERE previous.occurrence_id = sp.occurrence_id
@@ -330,237 +557,165 @@ class ResultStorage:
                       AND previous.source_end > sp.source_start
                )"""
         ).fetchone()[0]
-        malformed_span_sequences = self.connection.execute(
-            """SELECT COUNT(*) FROM occurrences o
-            WHERE NOT EXISTS (
-                    SELECT 1 FROM occurrence_spans sp
-                    WHERE sp.occurrence_id = o.occurrence_id
-                  )
-               OR EXISTS (
-                    SELECT 1 FROM (
-                        SELECT occurrence_id, COUNT(*) AS span_count,
-                               MIN(ordinal) AS first_ordinal, MAX(ordinal) AS last_ordinal
-                        FROM occurrence_spans GROUP BY occurrence_id
-                    ) spans
-                    WHERE spans.occurrence_id = o.occurrence_id
-                      AND (spans.first_ordinal != 0
-                           OR spans.last_ordinal != spans.span_count - 1)
-               )"""
+        missing_spans = self.connection.execute(
+            """SELECT COUNT(*) FROM occurrences o WHERE NOT EXISTS (
+                SELECT 1 FROM occurrence_spans sp
+                WHERE sp.occurrence_id = o.occurrence_id
+            )"""
         ).fetchone()[0]
-        if invalid_spans or malformed_span_sequences:
+        malformed_span_sequences = self.connection.execute(
+            """SELECT COUNT(*) FROM (
+                SELECT occurrence_id, COUNT(*) AS span_count,
+                       MIN(ordinal) AS first_ordinal, MAX(ordinal) AS last_ordinal
+                FROM occurrence_spans GROUP BY occurrence_id
+            ) spans
+            WHERE spans.first_ordinal != 0
+               OR spans.last_ordinal != spans.span_count - 1"""
+        ).fetchone()[0]
+        if invalid_spans or missing_spans or malformed_span_sequences:
             raise ResultInvariantError("source span is invalid")
 
         invalid_occurrence_sources = self.connection.execute(
             """SELECT COUNT(*) FROM occurrences o
-            JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
-            JOIN strings canonical ON canonical.string_id = o.canonical_string_id
-            WHERE o.document_id != sb.document_id
+            JOIN match_items i ON i.item_id = o.item_id
+            LEFT JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
+            WHERE o.occurrence_index < 0
+               OR o.block_index < 0
                OR o.source_unit_index < 0
-               OR canonical.char_length < 8
-               OR (o.unit_kind = 'prose' AND (
-                    sb.block_kind != 'prose' OR o.source_unit_index != 0
+               OR (i.item_kind = 'structured_unit' AND (
+                    o.unit_kind NOT IN ('prose', 'table_row')
+                    OR o.block_id IS NULL OR o.block_index IS NULL
+                    OR o.source_block_id IS NULL OR o.source_unit_index IS NULL
                ))
-               OR (o.unit_kind = 'table_row'
-                   AND sb.block_kind NOT IN (
-                       'html_table', 'html_table_recovered', 'pipe_table'
-                   ))
-               OR (o.unit_kind = 'table_row' AND (
-                    lower(canonical.text) LIKE '%<table%'
-                    OR lower(canonical.text) LIKE '%<tr%'
-                    OR lower(canonical.text) LIKE '%<td%'
-                    OR lower(canonical.text) LIKE '%<th%'
-               ))"""
+               OR (i.item_kind = 'aligned_region'
+                   AND o.unit_kind != 'aligned_region')
+               OR (o.source_block_id IS NOT NULL AND (
+                      sb.document_id != o.document_id
+                      OR (o.unit_kind = 'prose' AND o.source_unit_index != 0)
+                  ))"""
         ).fetchone()[0]
-        malformed_occurrence_sequences = self.connection.execute(
-            """SELECT COUNT(*) FROM (
-                SELECT document_id, COUNT(*) AS block_count,
-                       MIN(block_index) AS first_index,
-                       MAX(block_index) AS last_index
-                FROM occurrences GROUP BY document_id
-            ) blocks
-            WHERE blocks.first_index != 0
-               OR blocks.last_index != blocks.block_count - 1"""
-        ).fetchone()[0]
-        if invalid_occurrence_sources or malformed_occurrence_sequences:
+        if invalid_occurrence_sources:
             raise ResultInvariantError("occurrence source relation is invalid")
 
-        unrelated_exact_occurrences = self.connection.execute(
-            """SELECT COUNT(*) FROM exact_group_occurrences ego
-            JOIN exact_groups eg ON eg.group_id = ego.group_id
-            JOIN occurrences o ON o.occurrence_id = ego.occurrence_id
-            WHERE o.canonical_string_id != eg.canonical_string_id"""
-        ).fetchone()[0]
-        if unrelated_exact_occurrences:
-            raise ResultInvariantError("exact group contains unrelated occurrence")
-
-        missing_exact_occurrences = self.connection.execute(
-            """SELECT COUNT(*) FROM exact_groups eg
-            JOIN occurrences o ON o.canonical_string_id = eg.canonical_string_id
-            WHERE NOT EXISTS (
-                SELECT 1 FROM exact_group_occurrences ego
-                WHERE ego.group_id = eg.group_id
-                  AND ego.occurrence_id = o.occurrence_id
-            )"""
-        ).fetchone()[0]
-        if missing_exact_occurrences:
-            raise ResultInvariantError("exact group does not contain every occurrence")
-
-        missing_exact_groups = self.connection.execute(
-            """SELECT COUNT(*) FROM (
-                SELECT o.canonical_string_id
-                FROM occurrences o
-                GROUP BY o.canonical_string_id
-                HAVING COUNT(DISTINCT o.document_id) >= 2
-                   AND NOT EXISTS (
-                       SELECT 1 FROM exact_groups eg
-                       WHERE eg.canonical_string_id = o.canonical_string_id
-                   )
-            )"""
-        ).fetchone()[0]
-        if missing_exact_groups:
-            raise ResultInvariantError(
-                "cross-document canonical text lacks exact group"
-            )
-
         invalid_exact = self.connection.execute(
-            """SELECT COUNT(*) FROM exact_groups eg
-            WHERE (SELECT COUNT(DISTINCT o.document_id)
-                   FROM exact_group_occurrences ego
-                   JOIN occurrences o ON o.occurrence_id = ego.occurrence_id
-                   WHERE ego.group_id = eg.group_id) < 2"""
+            """SELECT COUNT(*) FROM match_groups g
+            WHERE g.category = 'exact' AND (
+                (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.group_id) != 1
+                OR (SELECT COUNT(DISTINCT o.document_id)
+                    FROM group_members m JOIN occurrences o ON o.item_id = m.item_id
+                    WHERE m.group_id = g.group_id) < 2
+            )"""
         ).fetchone()[0]
         if invalid_exact:
             raise ResultInvariantError("exact group does not span two documents")
 
-        missing_representatives = self.connection.execute(
-            """SELECT COUNT(*) FROM similar_groups sg
-            WHERE NOT EXISTS (
-                SELECT 1 FROM similar_group_members m
-                WHERE m.group_id = sg.group_id
-                  AND m.canonical_string_id = sg.representative_string_id
+        missing_exact = self.connection.execute(
+            """SELECT COUNT(*) FROM match_items i
+            WHERE (SELECT COUNT(DISTINCT o.document_id) FROM occurrences o
+                   WHERE o.item_id = i.item_id) >= 2
+              AND NOT EXISTS (
+                  SELECT 1 FROM group_members m JOIN match_groups g
+                    ON g.group_id = m.group_id
+                  WHERE m.item_id = i.item_id AND g.category = 'exact'
+              )"""
+        ).fetchone()[0]
+        if missing_exact:
+            raise ResultInvariantError("cross-document canonical text lacks exact group")
+
+        invalid_representative = self.connection.execute(
+            """SELECT COUNT(*) FROM match_groups g WHERE NOT EXISTS (
+                SELECT 1 FROM group_members m
+                WHERE m.group_id = g.group_id
+                  AND m.item_id = g.representative_item_id
             )"""
         ).fetchone()[0]
-        if missing_representatives:
+        if invalid_representative:
             raise ResultInvariantError("representative is not a group member")
 
-        invalid_similar_members = self.connection.execute(
-            """SELECT COUNT(*) FROM similar_group_members m
-            WHERE NOT EXISTS (
-                    SELECT 1 FROM fingerprints f
-                    WHERE f.canonical_string_id = m.canonical_string_id
-                  )
-               OR NOT EXISTS (
-                    SELECT 1 FROM occurrences o
-                    WHERE o.canonical_string_id = m.canonical_string_id
-                  )
-               OR (SELECT COUNT(DISTINCT o.document_id) FROM occurrences o
-                   WHERE o.canonical_string_id = m.canonical_string_id) != 1"""
+        ungrouped_items = self.connection.execute(
+            """SELECT COUNT(*) FROM match_items i WHERE NOT EXISTS (
+                SELECT 1 FROM group_members m WHERE m.item_id = i.item_id
+            )"""
         ).fetchone()[0]
-        exact_similar_overlap = self.connection.execute(
-            """SELECT COUNT(*) FROM exact_groups eg
-            JOIN similar_group_members m
-              ON m.canonical_string_id = eg.canonical_string_id"""
-        ).fetchone()[0]
-        if invalid_similar_members or exact_similar_overlap:
-            raise ResultInvariantError(
-                "similar member violates fingerprint or exact partition"
-            )
+        if ungrouped_items:
+            raise ResultInvariantError("match item does not belong to a group")
 
         invalid_similar = self.connection.execute(
-            """SELECT COUNT(*) FROM similar_group_members m
-            JOIN similar_groups g ON g.group_id = m.group_id
-            WHERE m.canonical_string_id != g.representative_string_id
-              AND NOT EXISTS (
-                SELECT 1 FROM similar_group_evidence ge
-                JOIN evidence_edges e ON e.edge_id = ge.edge_id
-                WHERE ge.group_id = m.group_id
-                  AND ((e.left_string_id = g.representative_string_id
-                        AND e.right_string_id = m.canonical_string_id)
-                    OR (e.right_string_id = g.representative_string_id
-                        AND e.left_string_id = m.canonical_string_id))
-              )"""
+            """SELECT COUNT(*) FROM match_groups g WHERE g.category = 'similar' AND (
+                (SELECT COUNT(*) FROM group_members m WHERE m.group_id = g.group_id) < 2
+                OR (SELECT COUNT(*) FROM group_evidence ge
+                    WHERE ge.group_id = g.group_id)
+                   != (SELECT COUNT(*) - 1 FROM group_members m
+                       WHERE m.group_id = g.group_id)
+                OR EXISTS (
+                    SELECT 1 FROM group_members m
+                    WHERE m.group_id = g.group_id
+                      AND m.item_id != g.representative_item_id
+                      AND NOT EXISTS (
+                          SELECT 1 FROM group_evidence ge
+                          JOIN evidence_edges e ON e.edge_id = ge.edge_id
+                          WHERE ge.group_id = g.group_id
+                            AND ((e.left_item_id = g.representative_item_id
+                                  AND e.right_item_id = m.item_id)
+                              OR (e.right_item_id = g.representative_item_id
+                                  AND e.left_item_id = m.item_id))
+                      )
+                )
+            )"""
         ).fetchone()[0]
         if invalid_similar:
             raise ResultInvariantError("similar member lacks representative evidence")
 
         malformed_evidence = self.connection.execute(
-            """SELECT COUNT(*) FROM similar_group_evidence ge
-            JOIN evidence_edges e ON e.edge_id = ge.edge_id
-            WHERE e.metric != 'simhash_hamming'
-               OR e.distance < 0 OR e.threshold < 0 OR e.threshold > 11
-               OR e.distance > e.threshold
+            """SELECT COUNT(*) FROM evidence_edges e
+            WHERE (e.score_direction = 'lower' AND e.primary_value > e.threshold)
+               OR (e.score_direction = 'higher' AND e.primary_value < e.threshold)
                OR NOT EXISTS (
-                    SELECT 1 FROM similar_group_members left_member
-                    WHERE left_member.group_id = ge.group_id
-                      AND left_member.canonical_string_id = e.left_string_id
+                    SELECT 1 FROM occurrences lo JOIN occurrences ro
+                      ON lo.document_id != ro.document_id
+                    WHERE lo.item_id = e.left_item_id
+                      AND ro.item_id = e.right_item_id
                )
                OR NOT EXISTS (
-                    SELECT 1 FROM similar_group_members right_member
-                    WHERE right_member.group_id = ge.group_id
-                      AND right_member.canonical_string_id = e.right_string_id
-               )
-               OR EXISTS (
-                    SELECT 1 FROM occurrences left_occurrence
-                    JOIN occurrences right_occurrence
-                      ON right_occurrence.canonical_string_id = e.right_string_id
-                     AND right_occurrence.document_id = left_occurrence.document_id
-                    WHERE left_occurrence.canonical_string_id = e.left_string_id
+                    SELECT 1 FROM edge_metrics em
+                    WHERE em.edge_id = e.edge_id
+                      AND em.metric = e.primary_metric
+                      AND em.value = e.primary_value
                )"""
         ).fetchone()[0]
         orphan_evidence = self.connection.execute(
-            """SELECT COUNT(*) FROM evidence_edges e
-            WHERE NOT EXISTS (
-                SELECT 1 FROM similar_group_evidence ge WHERE ge.edge_id = e.edge_id
+            """SELECT COUNT(*) FROM evidence_edges e WHERE NOT EXISTS (
+                SELECT 1 FROM group_evidence ge WHERE ge.edge_id = e.edge_id
             )"""
         ).fetchone()[0]
-        nonminimal_evidence = self.connection.execute(
-            """SELECT COUNT(*) FROM similar_groups sg
-            WHERE (SELECT COUNT(*) FROM similar_group_evidence ge
-                   WHERE ge.group_id = sg.group_id)
-                != (SELECT COUNT(*) - 1 FROM similar_group_members m
-                    WHERE m.group_id = sg.group_id)"""
-        ).fetchone()[0]
-        if malformed_evidence or orphan_evidence or nonminimal_evidence:
+        if malformed_evidence or orphan_evidence:
             raise ResultInvariantError("similar evidence is malformed")
 
-        fingerprint_rows = self.connection.execute(
-            """SELECT e.distance, left_fingerprint.simhash64, right_fingerprint.simhash64
-            FROM evidence_edges e
-            JOIN fingerprints left_fingerprint
-              ON left_fingerprint.canonical_string_id = e.left_string_id
-            JOIN fingerprints right_fingerprint
-              ON right_fingerprint.canonical_string_id = e.right_string_id"""
-        ).fetchall()
-        if any(
-            int(distance)
-            != hamming_distance(
-                fingerprint_from_blob(bytes(left_fingerprint)),
-                fingerprint_from_blob(bytes(right_fingerprint)),
+    def validate_structured_simhash(self) -> None:
+        from govdoc_compare.validation import validate_structured_simhash
+
+        validate_structured_simhash(
+            self.connection, compatibility_fingerprints=self._fingerprints
+        )
+
+    def validate_local_reuse(self) -> None:
+        from govdoc_compare.validation import validate_local_reuse
+
+        validate_local_reuse(self.connection)
+
+    def validate(self) -> None:
+        self.validate_common()
+        verifiers = {
+            str(row[0]) for row in self.connection.execute(
+                "SELECT DISTINCT verifier FROM evidence_edges"
             )
-            for distance, left_fingerprint, right_fingerprint in fingerprint_rows
-        ):
-            raise ResultInvariantError("evidence distance does not match fingerprints")
-
-        malformed_similar_groups = self.connection.execute(
-            """SELECT COUNT(*) FROM similar_groups sg
-            WHERE (SELECT COUNT(*) FROM similar_group_members m
-                   WHERE m.group_id = sg.group_id) < 2
-               OR (SELECT COUNT(DISTINCT o.document_id)
-                   FROM similar_group_members m
-                   JOIN occurrences o ON o.canonical_string_id = m.canonical_string_id
-                   WHERE m.group_id = sg.group_id) < 2"""
-        ).fetchone()[0]
-        if malformed_similar_groups:
-            raise ResultInvariantError("similar group does not span two documents")
-
-        duplicate_members = self.connection.execute(
-            """SELECT COUNT(*) FROM (
-                SELECT canonical_string_id FROM similar_group_members
-                GROUP BY canonical_string_id HAVING COUNT(*) != 1
-            )"""
-        ).fetchone()[0]
-        if duplicate_members:
-            raise ResultInvariantError("similar member appears in multiple groups")
+        }
+        if verifiers <= {"simhash-v1"}:
+            self.validate_structured_simhash()
+        elif verifiers <= {"banded-local-edit-v1"}:
+            self.validate_local_reuse()
+        else:
+            raise ResultInvariantError("result mixes algorithm verifiers")
 
     def checkpoint_and_close(self) -> None:
         self.connection.commit()
@@ -573,32 +728,36 @@ class ResultStorage:
 
 
 class ResultReader:
-    """Read-only count and paged-view access to a completed result."""
+    """Read-only bounded access to one schema-v4 result."""
 
     def __init__(self, path: Path) -> None:
         self.path = path
         self.connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         self.connection.row_factory = sqlite3.Row
+        version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
+        if version != SCHEMA_VERSION:
+            self.connection.close()
+            raise ValueError("ResultReader only reads schema v4")
 
     def close(self) -> None:
         self.connection.close()
 
     def counts(self) -> dict[str, int]:
-        tables = [
-            "documents",
-            "strings",
-            "source_blocks",
-            "occurrences",
-            "exact_groups",
-            "similar_groups",
-            "evidence_edges",
-        ]
-        return {
-            table: int(
-                self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-            )
-            for table in tables
+        direct = {
+            table: int(self.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+            for table in ("documents", "strings", "source_blocks", "match_items", "occurrences", "evidence_edges")
         }
+        direct["exact_groups"] = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM match_groups WHERE category = 'exact'"
+            ).fetchone()[0]
+        )
+        direct["similar_groups"] = int(
+            self.connection.execute(
+                "SELECT COUNT(*) FROM match_groups WHERE category = 'similar'"
+            ).fetchone()[0]
+        )
+        return direct
 
     def fetch_group_page(
         self, category: str, *, page: int = 1, page_size: int = 100
@@ -606,22 +765,50 @@ class ResultReader:
         if category not in {"exact", "similar"}:
             raise ValueError("category must be exact or similar")
         if page < 1 or not 1 <= page_size <= 100:
-            raise ValueError(
-                "page must be positive and page_size must be between 1 and 100"
-            )
+            raise ValueError("page must be positive and page_size must be between 1 and 100")
         total = int(
             self.connection.execute(
-                f"SELECT COUNT(*) FROM {category}_groups"
+                "SELECT COUNT(*) FROM match_groups WHERE category = ?", (category,)
             ).fetchone()[0]
         )
         offset = (page - 1) * page_size
-        items = (
-            self._fetch_exact_items(page_size, offset)
-            if category == "exact"
-            else self._fetch_similar_items(page_size, offset)
-        )
-        returned = len(items)
-        remaining = max(total - offset - returned, 0)
+        rows = self.connection.execute(
+            """SELECT g.group_id, g.representative_item_id,
+                      ri.item_kind,
+                      substr(s.text, 1, ?) AS text_preview,
+                      s.char_length,
+                      COUNT(DISTINCT o.document_id) AS document_count,
+                      COUNT(DISTINCT m.item_id) AS member_count,
+                      COUNT(DISTINCT o.occurrence_id) AS occurrence_count,
+                      MAX(e.primary_value) AS max_primary_value,
+                      MIN(e.primary_metric) AS primary_metric,
+                      MIN(e.score_direction) AS score_direction
+            FROM match_groups g
+            JOIN group_members m ON m.group_id = g.group_id
+            JOIN match_items i ON i.item_id = m.item_id
+            JOIN occurrences o ON o.item_id = i.item_id
+            JOIN match_items ri ON ri.item_id = g.representative_item_id
+            JOIN strings s ON s.string_id = ri.canonical_string_id
+            LEFT JOIN group_evidence ge ON ge.group_id = g.group_id
+            LEFT JOIN evidence_edges e ON e.edge_id = ge.edge_id
+            WHERE g.category = ?
+            GROUP BY g.group_id
+            ORDER BY document_count DESC, s.char_length DESC,
+                     max_primary_value ASC, g.group_id
+            LIMIT ? OFFSET ?""",
+            (VIEW_PREVIEW_CHARS, category, page_size, offset),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            if category == "exact":
+                item["canonical_string_id"] = item["representative_item_id"]
+            else:
+                item["representative_string_id"] = item["representative_item_id"]
+                item["representative_preview"] = item["text_preview"]
+                item["max_distance"] = item["max_primary_value"]
+            items.append(item)
+        remaining = max(total - offset - len(items), 0)
         return {
             "category": category,
             "page": page,
@@ -632,136 +819,183 @@ class ResultReader:
             "items": items,
         }
 
-    def _fetch_exact_items(self, limit: int, offset: int) -> list[dict[str, Any]]:
-        rows = self.connection.execute(
-            """SELECT eg.group_id, eg.canonical_string_id,
-                      substr(s.text, 1, ?) AS text_preview, s.char_length,
-                      COUNT(DISTINCT o.document_id) AS document_count,
-                      COUNT(*) AS occurrence_count
-            FROM exact_groups eg
-            JOIN strings s ON s.string_id = eg.canonical_string_id
-            JOIN exact_group_occurrences ego ON ego.group_id = eg.group_id
-            JOIN occurrences o ON o.occurrence_id = ego.occurrence_id
-            GROUP BY eg.group_id
-            ORDER BY document_count DESC, s.char_length DESC, eg.group_id
-            LIMIT ? OFFSET ?""",
-            (VIEW_PREVIEW_CHARS, limit, offset),
-        ).fetchall()
-        return [dict(row) for row in rows]
-
-    def _fetch_similar_items(self, limit: int, offset: int) -> list[dict[str, Any]]:
-        rows = self.connection.execute(
-            """SELECT sg.group_id, sg.representative_string_id,
-                      substr(s.text, 1, ?) AS representative_preview, s.char_length,
-                      COUNT(DISTINCT o.document_id) AS document_count,
-                      COUNT(DISTINCT m.canonical_string_id) AS member_count,
-                      MAX(e.distance) AS max_distance
-            FROM similar_groups sg
-            JOIN strings s ON s.string_id = sg.representative_string_id
-            JOIN similar_group_members m ON m.group_id = sg.group_id
-            JOIN occurrences o ON o.canonical_string_id = m.canonical_string_id
-            LEFT JOIN similar_group_evidence ge ON ge.group_id = sg.group_id
-            LEFT JOIN evidence_edges e ON e.edge_id = ge.edge_id
-            GROUP BY sg.group_id
-            ORDER BY document_count DESC, s.char_length DESC, max_distance ASC, sg.group_id
-            LIMIT ? OFFSET ?""",
-            (VIEW_PREVIEW_CHARS, limit, offset),
-        ).fetchall()
-        return [dict(row) for row in rows]
-
     def fetch_group_detail(self, category: str, group_id: str) -> dict[str, Any]:
-        """Load full text and evidence for one explicitly requested group."""
-
+        row = self.connection.execute(
+            """SELECT g.group_id, g.category, g.representative_item_id,
+                      s.text, s.char_length
+            FROM match_groups g
+            JOIN match_items i ON i.item_id = g.representative_item_id
+            JOIN strings s ON s.string_id = i.canonical_string_id
+            WHERE g.group_id = ? AND g.category = ?""",
+            (group_id, category),
+        ).fetchone()
+        if row is None:
+            raise KeyError(group_id)
+        members = self._fetch_members(group_id, int(row["representative_item_id"]))
+        occurrences = [
+            occurrence
+            for member in members
+            for occurrence in member["occurrences"]
+        ]
         if category == "exact":
-            row = self.connection.execute(
-                """SELECT eg.group_id, eg.canonical_string_id, s.text, s.char_length
-                FROM exact_groups eg JOIN strings s ON s.string_id = eg.canonical_string_id
-                WHERE eg.group_id = ?""",
-                (group_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(group_id)
-            occurrences = self.connection.execute(
-                """SELECT o.occurrence_id, o.document_id, o.block_index,
-                          o.source_block_id, sb.source_block_index,
-                          o.source_unit_index, o.unit_kind, sb.block_kind
-                FROM exact_group_occurrences ego
-                JOIN occurrences o ON o.occurrence_id = ego.occurrence_id
-                JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
-                WHERE ego.group_id = ? ORDER BY o.document_id, o.block_index""",
-                (group_id,),
-            ).fetchall()
-            detail = dict(row)
-            detail["occurrences"] = self._with_source_spans(occurrences)
-            return detail
-        if category == "similar":
-            row = self.connection.execute(
-                """SELECT sg.group_id, sg.representative_string_id, s.text AS representative_text
-                FROM similar_groups sg
-                JOIN strings s ON s.string_id = sg.representative_string_id
-                WHERE sg.group_id = ?""",
-                (group_id,),
-            ).fetchone()
-            if row is None:
-                raise KeyError(group_id)
-            members = self.connection.execute(
-                """SELECT m.canonical_string_id, s.text
-                FROM similar_group_members m
-                JOIN strings s ON s.string_id = m.canonical_string_id
-                WHERE m.group_id = ? ORDER BY m.canonical_string_id""",
-                (group_id,),
-            ).fetchall()
-            edges = self.connection.execute(
-                """SELECT e.left_string_id, e.right_string_id, e.distance, e.threshold
-                FROM similar_group_evidence ge
-                JOIN evidence_edges e ON e.edge_id = ge.edge_id
-                WHERE ge.group_id = ? ORDER BY e.left_string_id, e.right_string_id""",
-                (group_id,),
-            ).fetchall()
-            occurrences = self.connection.execute(
-                """SELECT o.occurrence_id, o.document_id, o.block_index,
-                          o.canonical_string_id, o.source_block_id,
-                          sb.source_block_index, o.source_unit_index,
-                          o.unit_kind, sb.block_kind
-                FROM similar_group_members m
-                JOIN occurrences o ON o.canonical_string_id = m.canonical_string_id
-                JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
-                WHERE m.group_id = ?
-                ORDER BY o.document_id, o.block_index, o.occurrence_id""",
-                (group_id,),
-            ).fetchall()
-            detail = dict(row)
-            detail["members"] = [dict(item) for item in members]
-            detail["evidence_edges"] = [dict(item) for item in edges]
-            detail["occurrences"] = self._with_source_spans(occurrences)
-            return detail
-        raise ValueError("category must be exact or similar")
-
-    def _with_source_spans(
-        self, occurrences: Sequence[sqlite3.Row]
-    ) -> list[dict[str, Any]]:
-        items = [dict(occurrence) for occurrence in occurrences]
-        if not items:
-            return items
-        occurrence_ids = [int(item["occurrence_id"]) for item in items]
-        placeholders = ",".join("?" for _ in occurrence_ids)
-        rows = self.connection.execute(
-            f"""SELECT occurrence_id, source_start, source_end
-            FROM occurrence_spans
-            WHERE occurrence_id IN ({placeholders})
-            ORDER BY occurrence_id, ordinal""",
-            occurrence_ids,
-        ).fetchall()
-        spans_by_occurrence: dict[int, list[dict[str, int]]] = {
-            occurrence_id: [] for occurrence_id in occurrence_ids
-        }
-        for row in rows:
-            spans_by_occurrence[int(row["occurrence_id"])].append(
-                {
-                    "start": int(row["source_start"]),
-                    "end": int(row["source_end"]),
-                }
+            return {
+                "group_id": group_id,
+                "category": category,
+                "item_kind": str(members[0]["item_kind"]),
+                "canonical_string_id": int(row["representative_item_id"]),
+                "text": str(row["text"]),
+                "char_length": int(row["char_length"]),
+                "occurrences": occurrences,
+            }
+        edges = self._fetch_evidence(group_id)
+        evidence_by_member: dict[int, dict[str, Any]] = {}
+        representative = int(row["representative_item_id"])
+        for edge in edges:
+            other = (
+                edge["right_item_id"]
+                if edge["left_item_id"] == representative
+                else edge["left_item_id"]
             )
-        for item in items:
-            item["source_spans"] = spans_by_occurrence[int(item["occurrence_id"])]
+            evidence_by_member[int(other)] = edge
+        for member in members:
+            member["is_representative"] = member["item_id"] == representative
+            member["evidence"] = evidence_by_member.get(member["item_id"])
+        return {
+            "group_id": group_id,
+            "category": category,
+            "representative_item_id": representative,
+            "representative_string_id": representative,
+            "representative_text": str(row["text"]),
+            "char_length": int(row["char_length"]),
+            "members": members,
+            "occurrences": occurrences,
+            "evidence_edges": edges,
+        }
+
+    def _fetch_members(self, group_id: str, representative: int) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT i.item_id, i.item_kind, s.text, s.char_length
+            FROM group_members m JOIN match_items i ON i.item_id = m.item_id
+            JOIN strings s ON s.string_id = i.canonical_string_id
+            WHERE m.group_id = ?
+            ORDER BY i.item_id != ?, i.item_id""",
+            (group_id, representative),
+        ).fetchall()
+        return [
+            {
+                **dict(row),
+                "canonical_string_id": int(row["item_id"]),
+                "occurrences": self._fetch_occurrences(int(row["item_id"])),
+            }
+            for row in rows
+        ]
+
+    def _fetch_occurrences(self, item_id: int) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT o.occurrence_id, o.document_id, o.occurrence_index,
+                      o.block_id, o.block_index, o.source_block_id,
+                      o.source_unit_index, o.unit_kind,
+                      sb.source_block_index, sb.block_kind
+            FROM occurrences o
+            LEFT JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
+            WHERE o.item_id = ?
+            ORDER BY o.document_id, o.occurrence_index""",
+            (item_id,),
+        ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["source_spans"] = [
+                dict(span)
+                for span in self.connection.execute(
+                    """SELECT source_block_id, source_start AS start, source_end AS end
+                    FROM occurrence_spans WHERE occurrence_id = ? ORDER BY ordinal""",
+                    (row["occurrence_id"],),
+                ).fetchall()
+            ]
+            items.append(item)
         return items
+
+    def _fetch_evidence(self, group_id: str) -> list[dict[str, Any]]:
+        rows = self.connection.execute(
+            """SELECT e.* FROM group_evidence ge
+            JOIN evidence_edges e ON e.edge_id = ge.edge_id
+            WHERE ge.group_id = ? ORDER BY e.edge_id""",
+            (group_id,),
+        ).fetchall()
+        result = []
+        for row in rows:
+            edge = dict(row)
+            edge["distance"] = edge["primary_value"]
+            edge["left_string_id"] = edge["left_item_id"]
+            edge["right_string_id"] = edge["right_item_id"]
+            edge["metric"] = edge["primary_metric"]
+            edge["metric_label"] = metric_label(str(edge["primary_metric"]))
+            edge["metrics"] = {
+                str(metric): float(value)
+                for metric, value in self.connection.execute(
+                    "SELECT metric, value FROM edge_metrics WHERE edge_id = ?",
+                    (row["edge_id"],),
+                )
+            }
+            edge["alignment_ops"] = [
+                dict(op)
+                for op in self.connection.execute(
+                    """SELECT op, left_start, left_end, right_start, right_end
+                    FROM alignment_ops WHERE edge_id = ? ORDER BY ordinal""",
+                    (row["edge_id"],),
+                ).fetchall()
+            ]
+            edge["evidence_type"] = (
+                "alignment_evidence"
+                if edge["alignment_ops"]
+                else "score_evidence"
+            )
+            result.append(edge)
+        return result
+
+
+def metric_label(metric: str) -> str:
+    """Return the reviewed display label for a persisted metric name."""
+
+    return _METRIC_LABELS.get(metric, "证据指标")
+
+
+def alignment_record(
+    *,
+    left_item_id: int,
+    right_item_id: int,
+    edit_ratio: float,
+    threshold: float,
+    edit_count: int,
+    aligned_chars: int,
+    ops: Sequence[AlignmentOp],
+) -> EvidenceRecord:
+    """Build the normative evidence shape used by local-reuse."""
+
+    left_chars = ops[-1].left_end if ops else 0
+    right_chars = ops[-1].right_end if ops else 0
+    equal_chars = sum(
+        operation.left_end - operation.left_start
+        for operation in ops
+        if operation.op == "equal"
+    )
+    coverage = equal_chars / max(left_chars, right_chars, 1)
+    return EvidenceRecord(
+        left_item_id=left_item_id,
+        right_item_id=right_item_id,
+        verifier="banded-local-edit-v1",
+        primary_metric="edit_ratio",
+        primary_value=edit_ratio,
+        threshold=threshold,
+        score_direction="lower",
+        metrics=(
+            ("edit_count", float(edit_count)),
+            ("aligned_chars", float(aligned_chars)),
+            ("left_chars", float(left_chars)),
+            ("right_chars", float(right_chars)),
+            ("equal_chars", float(equal_chars)),
+            ("coverage", coverage),
+        ),
+        alignment_ops=tuple(ops),
+    )

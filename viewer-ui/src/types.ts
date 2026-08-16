@@ -3,6 +3,9 @@ export interface RunRecord {
   available: boolean;
   error: string | null;
   case_id: string | null;
+  comparison_id: string | null;
+  algorithm_id: "structured-simhash" | "local-reuse" | null;
+  result_schema: number | null;
   started_at: string | null;
   document_count: number | null;
   exact_group_count: number | null;
@@ -28,8 +31,11 @@ export interface Page<T> {
 
 export interface Overview {
   run: RunRecord;
+  comparison_runs: RunRecord[];
   manifest: {
+    schema_version: number;
     case_id: string;
+    comparison_id: string | null;
     status: string;
     started_at: string;
     elapsed_seconds: number;
@@ -37,11 +43,14 @@ export interface Overview {
     counts: Record<string, number>;
     sizes: Record<string, number>;
     config: {
-      hamming_threshold?: number;
-      min_match_chars?: number;
-      min_similar_chars?: number;
+      algorithm: Record<string, number>;
+      limits: Record<string, number>;
     };
-    algorithms: Record<string, string | number>;
+    algorithm: {
+      id: string;
+      version: string | null;
+      result_schema: number | null;
+    };
     git: { commit: string | null; dirty: boolean | null };
   };
   database_counts: Record<string, number>;
@@ -58,6 +67,7 @@ export type SortKey =
 
 export interface GroupSummary {
   group_id: string;
+  item_kind?: "structured_unit" | "aligned_region";
   text_preview?: string;
   representative_preview?: string;
   char_length: number;
@@ -65,38 +75,72 @@ export interface GroupSummary {
   occurrence_count: number;
   member_count?: number;
   max_distance?: number;
+  max_primary_value?: number;
+  primary_metric?: string;
+  score_direction?: "lower" | "higher";
 }
 
 export interface SourceSpan {
+  source_block_id?: string;
   start: number;
   end: number;
 }
 
 export interface Occurrence {
   occurrence_id: number;
-  block_id: string;
+  block_id: string | null;
   document_id: string;
   block_index: number;
   canonical_string_id?: number;
-  source_block_id?: string;
+  source_block_id?: string | null;
   source_block_index?: number;
   source_unit_index?: number;
-  unit_kind?: "prose" | "table_row";
+  unit_kind?: "prose" | "table_row" | "aligned_region";
   block_kind?: string;
   source_spans: SourceSpan[];
 }
 
-export interface Evidence {
+interface EvidenceBase {
+  edge_id?: number;
+  left_item_id?: number;
+  right_item_id?: number;
   left_string_id: number;
   right_string_id: number;
   metric: string;
+  metric_label?: string;
   distance: number;
   threshold: number;
+  verifier?: string;
+  primary_metric?: string;
+  primary_value?: number;
+  score_direction?: "lower" | "higher";
+  metrics?: Record<string, number>;
+}
+
+export interface ScoreEvidence extends EvidenceBase {
+  evidence_type: "score_evidence";
+  alignment_ops?: never;
+}
+
+export interface AlignmentEvidence extends EvidenceBase {
+  evidence_type: "alignment_evidence";
+  alignment_ops: AlignmentOp[];
+}
+
+export type Evidence = ScoreEvidence | AlignmentEvidence;
+
+export interface AlignmentOp {
+  op: "equal" | "replace" | "insert" | "delete";
+  left_start: number;
+  left_end: number;
+  right_start: number;
+  right_end: number;
 }
 
 export interface ExactDetail {
   category: "exact";
   group_id: string;
+  item_kind?: "structured_unit" | "aligned_region";
   canonical_string_id: number;
   text: string;
   char_length: number;
@@ -104,6 +148,8 @@ export interface ExactDetail {
 }
 
 export interface SimilarMember {
+  item_id?: number;
+  item_kind?: "structured_unit" | "aligned_region";
   canonical_string_id: number;
   text: string;
   char_length: number;
@@ -140,6 +186,7 @@ export interface ContextBlock {
 export interface ContextResult {
   document_id: string;
   target_block_index: number;
+  target_block_indexes?: number[];
   radius: number;
   blocks: ContextBlock[];
 }

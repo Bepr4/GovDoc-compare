@@ -12,7 +12,7 @@ import subprocess
 import sys
 from typing import Any
 
-from govdoc_compare import InputDocument
+from govdoc_compare import InputDocument, StructuredSimHashConfig
 
 
 CASES = ("001-2", "002-21", "003-10", "004-2", "005-3", "006-3", "007-4")
@@ -25,7 +25,7 @@ EXPECTED_DOCUMENTS = {
     "006-3": 3,
     "007-4": 4,
 }
-_SAFE_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_SAFE_PREFIX_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,23}")
 
 
 def main() -> int:
@@ -34,6 +34,23 @@ def main() -> int:
     parser.add_argument("--case", action="append", choices=CASES)
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--output-prefix", default="legacy-baseline")
+    parser.add_argument(
+        "--algorithm",
+        action="append",
+        required=True,
+        choices=("structured-simhash", "local-reuse"),
+    )
+    parser.add_argument("--hamming-threshold", type=int)
+    parser.add_argument("--kgram-chars", type=int)
+    parser.add_argument("--window-hashes", type=int)
+    parser.add_argument("--min-match-chars", type=int)
+    parser.add_argument("--max-seed-gap-chars", type=int)
+    parser.add_argument("--max-diagonal-drift-chars", type=int)
+    parser.add_argument("--alignment-band-chars", type=int)
+    parser.add_argument("--max-edit-ratio", type=float)
+    parser.add_argument("--max-seed-pair-product-per-key", type=int)
+    parser.add_argument("--max-seed-pairs", type=int)
+    parser.add_argument("--max-alignment-candidates", type=int)
     parser.add_argument("--timeout-seconds", type=float, default=300.0)
     args = parser.parse_args()
 
@@ -43,6 +60,31 @@ def main() -> int:
         parser.error("--runs must be positive")
     if _SAFE_PREFIX_RE.fullmatch(args.output_prefix) is None:
         parser.error("--output-prefix is invalid")
+    local_flags = (
+        "kgram_chars",
+        "window_hashes",
+        "min_match_chars",
+        "max_seed_gap_chars",
+        "max_diagonal_drift_chars",
+        "alignment_band_chars",
+        "max_edit_ratio",
+        "max_seed_pair_product_per_key",
+        "max_seed_pairs",
+        "max_alignment_candidates",
+    )
+    if "local-reuse" in args.algorithm:
+        missing = [name for name in local_flags if getattr(args, name) is None]
+        if missing:
+            parser.error(
+                "local-reuse requires explicit parameters: "
+                + ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+            )
+    elif any(getattr(args, name) is not None for name in local_flags):
+        parser.error("local-reuse parameters require --algorithm local-reuse")
+    if "structured-simhash" not in args.algorithm and args.hamming_threshold is not None:
+        parser.error(
+            "--hamming-threshold requires --algorithm structured-simhash"
+        )
 
     repository_root = Path(__file__).resolve().parents[1]
     results_root = repository_root / "experiments" / "results"
@@ -54,76 +96,104 @@ def main() -> int:
     for case_id in selected_cases:
         documents = discover_documents(args.data_root, case_id)
         for run_number in range(1, args.runs + 1):
-            output_name = f"{args.output_prefix}-{timestamp}-{case_id}-r{run_number}"
-            output_dir = results_root / output_name
-            print(
-                json.dumps(
-                    {
-                        "event": "run_started",
-                        "case_id": case_id,
-                        "run": run_number,
-                        "document_count": len(documents),
-                    },
-                    ensure_ascii=False,
-                ),
-                flush=True,
-            )
-            command = [
-                sys.executable,
-                "-m",
-                "govdoc_compare",
-                "run",
-                "--case-id",
-                case_id,
-                "--output",
-                str(output_dir),
-                "--timeout-seconds",
-                str(args.timeout_seconds),
-            ]
-            for document in documents:
-                command.extend(["--input", f"{document.document_id}={document.path}"])
-            completed = subprocess.run(
-                command,
-                cwd=repository_root,
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            if completed.returncode != 0:
-                failure = _read_failure(output_dir)
-                records.append(
-                    {
-                        "case_id": case_id,
-                        "run": run_number,
-                        "status": "failed",
-                        "error_type": failure.get("error_type", "SubprocessError"),
-                        "exit_code": completed.returncode,
-                    }
+            comparison_id = f"cmp-{timestamp}-{case_id}-r{run_number}"
+            for algorithm in dict.fromkeys(args.algorithm):
+                output_name = f"{args.output_prefix}-v1-{timestamp}-{case_id}-r{run_number}"
+                output_dir = results_root / algorithm / output_name
+                print(
+                    json.dumps(
+                        {
+                            "event": "run_started",
+                            "case_id": case_id,
+                            "comparison_id": comparison_id,
+                            "algorithm_id": algorithm,
+                            "run": run_number,
+                            "document_count": len(documents),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    flush=True,
                 )
-                print(json.dumps(records[-1], ensure_ascii=False), flush=True)
-                _write_summary(results_root, args.output_prefix, timestamp, records)
-                return 1
+                command = [
+                    sys.executable,
+                    "-m",
+                    "govdoc_compare",
+                    "run",
+                    "--algorithm",
+                    algorithm,
+                    "--comparison-id",
+                    comparison_id,
+                    "--case-id",
+                    case_id,
+                    "--output",
+                    str(output_dir),
+                    "--timeout-seconds",
+                    str(args.timeout_seconds),
+                ]
+                if algorithm == "structured-simhash":
+                    command.extend(
+                        [
+                            "--hamming-threshold",
+                            str(
+                                args.hamming_threshold
+                                if args.hamming_threshold is not None
+                                else StructuredSimHashConfig().hamming_threshold
+                            ),
+                        ]
+                    )
+                else:
+                    for name in local_flags:
+                        command.extend(
+                            [f"--{name.replace('_', '-')}", str(getattr(args, name))]
+                        )
+                for document in documents:
+                    command.extend(["--input", f"{document.document_id}={document.path}"])
+                completed = subprocess.run(
+                    command,
+                    cwd=repository_root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                )
+                if completed.returncode != 0:
+                    failure = _read_failure(output_dir)
+                    records.append(
+                        {
+                            "case_id": case_id,
+                            "comparison_id": comparison_id,
+                            "algorithm_id": algorithm,
+                            "run": run_number,
+                            "status": "failed",
+                            "error_type": failure.get("error_type", "SubprocessError"),
+                            "exit_code": completed.returncode,
+                        }
+                    )
+                    print(json.dumps(records[-1], ensure_ascii=False), flush=True)
+                    _write_summary(results_root, args.output_prefix, timestamp, records)
+                    return 1
 
-            manifest = json.loads(
-                (output_dir / "manifest.json").read_text(encoding="utf-8")
-            )
-            record = {
-                "case_id": case_id,
-                "run": run_number,
-                "status": manifest["status"],
-                "output_name": output_name,
-                "elapsed_seconds": manifest["elapsed_seconds"],
-                "peak_rss_bytes": manifest["peak_rss_bytes"],
-                "counts": manifest["counts"],
-                "sizes": manifest["sizes"],
-                "stage_seconds": manifest["stage_seconds"],
-                "implementation_sha256": manifest["algorithms"][
-                    "implementation_sha256"
-                ],
-            }
-            records.append(record)
-            print(json.dumps(record, ensure_ascii=False), flush=True)
-            _write_summary(results_root, args.output_prefix, timestamp, records)
+                manifest = json.loads(
+                    (output_dir / "manifest.json").read_text(encoding="utf-8")
+                )
+                record = {
+                    "case_id": case_id,
+                    "comparison_id": comparison_id,
+                    "algorithm_id": algorithm,
+                    "run": run_number,
+                    "status": manifest["status"],
+                    "output_name": output_name,
+                    "elapsed_seconds": manifest["elapsed_seconds"],
+                    "peak_rss_bytes": manifest["peak_rss_bytes"],
+                    "counts": manifest["counts"],
+                    "sizes": manifest["sizes"],
+                    "stage_seconds": manifest["stage_seconds"],
+                    "implementation_sha256": manifest["algorithm"][
+                        "implementation_sha256"
+                    ],
+                }
+                records.append(record)
+                print(json.dumps(record, ensure_ascii=False), flush=True)
+                _write_summary(results_root, args.output_prefix, timestamp, records)
     return 0
 
 

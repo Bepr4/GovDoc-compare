@@ -52,7 +52,7 @@ def test_catalog_rejects_symlink_and_unknown_schema(tmp_path) -> None:
     outside.mkdir()
     (results / "linked").symlink_to(outside, target_is_directory=True)
     connection = sqlite3.connect(run / "result.sqlite3")
-    connection.execute("PRAGMA user_version = 4")
+    connection.execute("PRAGMA user_version = 5")
     connection.commit()
     connection.close()
 
@@ -61,7 +61,7 @@ def test_catalog_rejects_symlink_and_unknown_schema(tmp_path) -> None:
 
     assert len(page["items"]) == 1
     assert page["items"][0]["available"] is False
-    assert page["items"][0]["error"] == "不支持的结果 schema: 4"
+    assert page["items"][0]["error"] == "不支持的结果 schema: 5"
     with pytest.raises(CatalogError):
         catalog.resolve_run("../outside")
     with pytest.raises(CatalogError):
@@ -92,3 +92,66 @@ def test_catalog_exposes_structured_run_coordinates(tmp_path) -> None:
     assert record["version"] == 4
     assert record["series"] == "full"
     assert record["repeat"] == 3
+
+
+def test_catalog_discovers_two_level_runs_and_links_only_verified_siblings(
+    tmp_path,
+) -> None:
+    results = tmp_path / "results"
+    structured = create_completed_run(
+        results / "structured-simhash", run_id="study-v1-20260816T010203Z-001-2-r1"
+    )
+    local = create_completed_run(
+        results / "local-reuse", run_id="study-v1-20260816T010203Z-001-2-r1"
+    )
+    mismatch = create_completed_run(
+        results / "local-reuse", run_id="study-v1-20260816T010203Z-001-2-r2"
+    )
+    _write_v2_manifest(structured, "structured-simhash", "cmp-study-001")
+    _write_v2_manifest(local, "local-reuse", "cmp-study-001")
+    _write_v2_manifest(
+        mismatch,
+        "local-reuse",
+        "cmp-study-001",
+        first_digest="f" * 64,
+    )
+
+    catalog = ResultCatalog(results)
+    page = catalog.list_runs(page_size=20)
+
+    assert page["total"] == 3
+    assert {
+        record["algorithm_id"] for record in page["items"] if record["available"]
+    } == {"structured-simhash", "local-reuse"}
+    siblings = catalog.comparison_runs(
+        "structured-simhash:study-v1-20260816T010203Z-001-2-r1"
+    )
+    assert [record["run_id"] for record in siblings] == [
+        "local-reuse:study-v1-20260816T010203Z-001-2-r1",
+        "structured-simhash:study-v1-20260816T010203Z-001-2-r1",
+    ]
+
+
+def _write_v2_manifest(
+    run_dir,
+    algorithm_id: str,
+    comparison_id: str,
+    *,
+    first_digest: str | None = None,
+) -> None:
+    path = run_dir / "manifest.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest["schema_version"] = 2
+    manifest["comparison_id"] = comparison_id
+    manifest["algorithm"] = {
+        "id": algorithm_id,
+        "version": f"{algorithm_id}-v1",
+        "result_schema": 4,
+    }
+    manifest["config"] = {"algorithm": {}, "limits": {}}
+    manifest.pop("algorithms", None)
+    manifest["documents"][0]["sha256"] = "a" * 64
+    manifest["documents"][1]["sha256"] = "b" * 64
+    if first_digest is not None:
+        manifest["documents"][0]["sha256"] = first_digest
+    path.write_text(json.dumps(manifest), encoding="utf-8")

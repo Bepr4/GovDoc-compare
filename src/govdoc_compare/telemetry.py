@@ -13,16 +13,14 @@ import subprocess
 import time
 from typing import Any
 
-from govdoc_compare.config import CompareConfig
+from govdoc_compare.config import AlgorithmConfig, RunLimits
 from govdoc_compare.errors import BudgetExceededError, ResultInvariantError
 
 
 _STAGES = (
     "created",
     "ingesting",
-    "exact_matching",
-    "fingerprinting",
-    "candidate_search",
+    "matching",
     "grouping",
     "validating",
     "completed",
@@ -34,7 +32,9 @@ class Telemetry:
     """Track one single-process run without retaining customer text."""
 
     case_id: str
-    config: CompareConfig
+    comparison_id: str
+    algorithm_config: AlgorithmConfig
+    run_limits: RunLimits
     start_monotonic: float = field(default_factory=time.monotonic)
     started_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     stage: str = "created"
@@ -67,7 +67,7 @@ class Telemetry:
         self.sizes[name] = int(value)
 
     def check_deadline(self) -> None:
-        if time.monotonic() - self.start_monotonic > self.config.timeout_seconds:
+        if time.monotonic() - self.start_monotonic > self.run_limits.timeout_seconds:
             raise BudgetExceededError("wall-clock deadline exceeded")
 
     def elapsed(self) -> float:
@@ -83,8 +83,10 @@ class Telemetry:
         status: str,
     ) -> dict[str, Any]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
             "case_id": self.case_id,
+            "comparison_id": self.comparison_id,
+            "algorithm": algorithms,
             "status": status,
             "started_at": self.started_at,
             "elapsed_seconds": self.elapsed(),
@@ -92,9 +94,11 @@ class Telemetry:
             "stage_seconds": self.stage_seconds,
             "counts": self.counts,
             "sizes": self.sizes,
-            "config": self.config.as_manifest(),
+            "config": {
+                "limits": self.run_limits.as_manifest(),
+                "algorithm": self.algorithm_config.as_manifest(),
+            },
             "documents": documents,
-            "algorithms": algorithms,
             "token_hash_cache": cache,
             "git": _git_state(repository_root),
             "environment": _environment(),

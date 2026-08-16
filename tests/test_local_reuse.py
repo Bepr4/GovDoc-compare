@@ -1,0 +1,358 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import random
+import sqlite3
+
+import pytest
+
+from govdoc_compare.alignment import align_local
+from govdoc_compare.config import (
+    LocalReuseConfig,
+    RunLimits,
+    StructuredSimHashConfig,
+)
+from govdoc_compare.local_reuse import (
+    Anchor,
+    ReuseRegion,
+    SeedPair,
+    _chain_pairs,
+    _pair_seeds,
+    _remove_dominated,
+    find_reuse_regions,
+)
+from govdoc_compare.local_stream import LocalStream, MappedChar, build_local_streams
+from govdoc_compare.models import InputDocument
+from govdoc_compare.pipeline import run_compare
+from govdoc_compare.storage import ResultReader
+from govdoc_compare.structured_text import parse_structured_blocks
+from govdoc_compare.viewer.queries import ViewerQueries
+from govdoc_compare.viewer.catalog import ResultCatalog
+from govdoc_compare.validation import validate_local_reuse
+from govdoc_compare.errors import ResultInvariantError
+from govdoc_compare.winnowing import fingerprint_text
+
+
+def _config(**overrides) -> LocalReuseConfig:
+    values = {
+        "kgram_chars": 4,
+        "window_hashes": 3,
+        "min_match_chars": 12,
+        "max_seed_gap_chars": 24,
+        "max_diagonal_drift_chars": 8,
+        "alignment_band_chars": 24,
+        "max_edit_ratio": 0.25,
+        "max_seed_pair_product_per_key": 100,
+        "max_seed_pairs": 10_000,
+        "max_alignment_candidates": 1_000,
+    }
+    values.update(overrides)
+    return LocalReuseConfig(**values)
+
+
+def _stream(document_id: str, text: str, index: int) -> LocalStream:
+    return LocalStream(
+        stream_id=f"{document_id}-p{index:05d}",
+        document_id=document_id,
+        unit_kind="prose",
+        text=text,
+        source_map=tuple(MappedChar(f"{document_id}-s00000", offset) for offset in range(len(text))),
+    )
+
+
+def test_winnowing_guarantee_boundary() -> None:
+    assert fingerprint_text("abcde", kgram_chars=4, window_hashes=3) == ()
+    assert fingerprint_text("abcdef", kgram_chars=4, window_hashes=3)
+
+
+def test_banded_alignment_records_a_normative_edit_path() -> None:
+    result = align_local(
+        "共同条款要求供应商按时提交全部证明材料",
+        "共同条款要求供应商及时提交全部证明材料",
+        band_chars=8,
+    )
+
+    assert result is not None
+    assert result.edit_count == 1
+    assert result.edit_ratio < 0.1
+    assert any(operation.op == "replace" for operation in result.ops)
+    assert result.ops[0].left_start == result.ops[0].right_start == 0
+    assert result.ops[-1].left_end == result.left_end - result.left_start
+
+
+def test_banded_alignment_records_insertions_and_is_deterministic() -> None:
+    arguments = (
+        "共同条款要求提交全部证明材料",
+        "共同条款要求按时提交全部证明材料",
+    )
+
+    first = align_local(*arguments, band_chars=8)
+    second = align_local(*arguments, band_chars=8)
+
+    assert first == second
+    assert first is not None
+    assert first.edit_count == 2
+    assert any(operation.op == "insert" for operation in first.ops)
+
+
+def test_stream_builder_joins_prose_but_keeps_table_rows_as_hard_boundaries() -> None:
+    source = (
+        "第一段连续正文内容\n\n第二段继续正文内容\n\n"
+        "<table><tr><td>独立表格行内容</td></tr></table>\n\n"
+        "表格之后正文内容"
+    )
+    parsed = parse_structured_blocks(source, min_match_chars=1)
+    source_ids = {
+        block.source_block_index: f"d0001-s{block.source_block_index:05d}"
+        for block in parsed.source_blocks
+    }
+
+    streams = build_local_streams("d0001", source, parsed, source_ids)
+
+    assert [stream.unit_kind for stream in streams] == [
+        "prose",
+        "table_row",
+        "prose",
+    ]
+    assert streams[0].text == "第一段连续正文内容 第二段继续正文内容"
+    assert streams[1].text == "独立表格行内容"
+    assert streams[2].text == "表格之后正文内容"
+
+
+def test_high_frequency_seeds_are_context_refined_without_cartesian_materialization() -> None:
+    streams = (_stream("d0001", "甲" * 100, 0), _stream("d0002", "甲" * 100, 1))
+    regions, stats = find_reuse_regions(
+        streams,
+        _config(max_seed_pair_product_per_key=4),
+    )
+    repeated_regions, repeated_stats = find_reuse_regions(
+        streams,
+        _config(max_seed_pair_product_per_key=4),
+    )
+
+    assert regions == repeated_regions
+    assert stats == repeated_stats
+    assert stats.seed_pair_upper_bound > stats.seed_pairs_emitted
+    assert stats.context_seed_pair_upper_bound > 0
+    assert stats.common_seed_keys > 0
+    assert stats.common_seed_occurrences > 0
+
+    fingerprints = tuple(
+        fingerprint_text(
+            stream.text,
+            kgram_chars=4,
+            window_hashes=3,
+        )
+        for stream in streams
+    )
+    emitted, _seed_stats, common = _pair_seeds(
+        streams,
+        fingerprints,
+        _config(max_seed_pair_product_per_key=4),
+        lambda: None,
+    )
+    assert common
+    assert all(
+        pair.left not in common and pair.right not in common for pair in emitted
+    )
+
+
+def test_indexed_seed_chaining_matches_the_small_brute_force_definition() -> None:
+    generator = random.Random(20260816)
+    config = _config(max_seed_gap_chars=20, max_diagonal_drift_chars=5)
+    for _ in range(20):
+        pairs = []
+        for selected_index in range(40):
+            left_offset = generator.randrange(0, 100)
+            right_offset = generator.randrange(0, 100)
+            pairs.append(
+                SeedPair(
+                    Anchor("d0001", 0, selected_index, left_offset, selected_index),
+                    Anchor("d0002", 1, selected_index, right_offset, selected_index),
+                )
+            )
+
+        indexed = _chain_pairs(pairs, config, lambda: None)
+        brute = _brute_chain_pairs(pairs, config)
+
+        assert [chain.pairs for chain in indexed] == brute
+
+
+def test_dominance_keeps_a_contained_region_with_a_better_metric() -> None:
+    regions = [
+        ReuseRegion(0, 1, 0, 20, 0, 20, "甲" * 20, "乙" * 20, 4, 0.2, ()),
+        ReuseRegion(0, 1, 5, 15, 5, 15, "甲" * 10, "乙" * 10, 1, 0.1, ()),
+        ReuseRegion(0, 1, 6, 14, 6, 14, "甲" * 8, "乙" * 8, 3, 0.3, ()),
+    ]
+
+    kept, dominated = _remove_dominated(regions)
+
+    assert [(region.left_start, region.left_end) for region in kept] == [
+        (0, 20),
+        (5, 15),
+    ]
+    assert dominated == 1
+
+
+def _brute_chain_pairs(
+    pairs: list[SeedPair], config: LocalReuseConfig
+) -> list[list[SeedPair]]:
+    chains: list[list[SeedPair]] = []
+    for pair in sorted(
+        pairs,
+        key=lambda value: (value.left.offset, value.right.offset),
+    ):
+        best_index: int | None = None
+        best_gap: int | None = None
+        for chain_index, chain in enumerate(chains):
+            previous = chain[-1]
+            left_gap = pair.left.offset - previous.left.offset
+            right_gap = pair.right.offset - previous.right.offset
+            drift = abs(
+                (pair.right.offset - pair.left.offset)
+                - (previous.right.offset - previous.left.offset)
+            )
+            if (
+                left_gap <= 0
+                or right_gap <= 0
+                or left_gap > config.max_seed_gap_chars
+                or right_gap > config.max_seed_gap_chars
+                or drift > config.max_diagonal_drift_chars
+            ):
+                continue
+            gap = left_gap + right_gap
+            if best_gap is None or gap < best_gap:
+                best_index = chain_index
+                best_gap = gap
+        if best_index is None:
+            chains.append([pair])
+        else:
+            chains[best_index].append(pair)
+    return chains
+
+
+def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("govdoc_compare.pipeline._repository_root", lambda: tmp_path)
+    (tmp_path / "experiments" / "results").mkdir(parents=True)
+    (tmp_path / "experiments" / "tmp").mkdir(parents=True)
+    (tmp_path / "src" / "govdoc_compare").mkdir(parents=True)
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='test'\n", encoding="utf-8")
+    (tmp_path / "src" / "govdoc_compare" / "pipeline.py").write_text(
+        "# synthetic implementation\n", encoding="utf-8"
+    )
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    first = inputs / "first.md"
+    second = inputs / "second.md"
+    first.write_text(
+        "项目说明开始\n\n共同条款要求供应商按时提交\n\n全部证明材料并承担相应责任\n\n项目说明结束",
+        encoding="utf-8",
+    )
+    second.write_text(
+        "其他说明开始\n\n共同条款要求供应商及时提交\n\n全部证明材料并承担相应责任\n\n其他说明结束",
+        encoding="utf-8",
+    )
+    output = tmp_path / "experiments" / "results" / "local-reuse" / "synthetic-v1"
+    documents = [InputDocument("d0001", first), InputDocument("d0002", second)]
+
+    summary = run_compare(
+        documents,
+        output,
+        case_id="synthetic-2",
+        comparison_id="cmp-synthetic-2",
+        limits=RunLimits(),
+        algorithm=_config(),
+    )
+
+    assert summary.status == "completed"
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["algorithm"]["id"] == "local-reuse"
+    assert manifest["algorithm"]["components"] == {
+        "normalizer": "legacy-whitespace-v1",
+        "text_stream": "structured-continuous-v1",
+        "fingerprint": "robust-winnowing-64-v1",
+        "verifier": "banded-local-edit-v1",
+        "grouping": "maximal-matching-star-v2",
+    }
+    assert manifest["config"]["algorithm"] == _config().as_manifest()
+    assert "seed_pair_upper_bound" in manifest["counts"]
+    assert "context_seed_pair_upper_bound" in manifest["counts"]
+    assert "seed_pairs_emitted" in manifest["counts"]
+    assert "overlapping_regions" in manifest["counts"]
+
+    structured_output = (
+        tmp_path
+        / "experiments"
+        / "results"
+        / "structured-simhash"
+        / "synthetic-v1"
+    )
+    run_compare(
+        documents,
+        structured_output,
+        case_id="synthetic-2",
+        comparison_id="cmp-synthetic-2",
+        limits=RunLimits(),
+        algorithm=StructuredSimHashConfig(),
+    )
+    catalog = ResultCatalog(tmp_path / "experiments" / "results")
+    assert {
+        record["algorithm_id"]
+        for record in catalog.comparison_runs("local-reuse:synthetic-v1")
+    } == {"local-reuse", "structured-simhash"}
+
+    reader = ResultReader(output / "result.sqlite3")
+    try:
+        assert reader.counts()["similar_groups"] >= 1
+        page = reader.fetch_group_page("similar")
+        detail = reader.fetch_group_detail("similar", page["items"][0]["group_id"])
+        edge = detail["evidence_edges"][0]
+        assert edge["primary_metric"] == "edit_ratio"
+        assert edge["metric_label"] == "编辑比例"
+        assert edge["evidence_type"] == "alignment_evidence"
+        assert edge["alignment_ops"]
+        assert any(operation["op"] == "replace" for operation in edge["alignment_ops"])
+        assert all(
+            occurrence["source_spans"]
+            for occurrence in detail["occurrences"]
+        )
+    finally:
+        reader.close()
+
+    viewer = ViewerQueries(output / "result.sqlite3")
+    try:
+        page = viewer.fetch_group_page("similar", page_size=20)
+        detail = viewer.fetch_group_detail("similar", page["items"][0]["group_id"])
+        occurrence = detail["occurrences"][0]
+        context = viewer.fetch_context(
+            occurrence["document_id"],
+            occurrence["source_block_index"],
+            occurrence_id=occurrence["occurrence_id"],
+        )
+        assert len(context["target_block_indexes"]) >= 2
+        assert any(block["is_target"] for block in context["blocks"])
+    finally:
+        viewer.close()
+
+    connection = sqlite3.connect(output / "result.sqlite3")
+    try:
+        replacement = connection.execute(
+            "SELECT edge_id, ordinal FROM alignment_ops WHERE op = 'replace' LIMIT 1"
+        ).fetchone()
+        assert replacement is not None
+        connection.execute(
+            "UPDATE alignment_ops SET op = 'equal' WHERE edge_id = ? AND ordinal = ?",
+            replacement,
+        )
+        with pytest.raises(ResultInvariantError, match="equal alignment"):
+            validate_local_reuse(connection)
+        connection.execute(
+            "UPDATE alignment_ops SET op = 'replace' WHERE edge_id = ? AND ordinal = ?",
+            replacement,
+        )
+        connection.execute("UPDATE evidence_edges SET threshold = 0.3")
+        with pytest.raises(ResultInvariantError, match="threshold"):
+            validate_local_reuse(connection, expected_threshold=0.25)
+    finally:
+        connection.close()

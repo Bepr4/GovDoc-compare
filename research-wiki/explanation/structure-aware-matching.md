@@ -1,87 +1,125 @@
-# 结构感知匹配怎样工作
+# 两套文书匹配算法怎样共存
 
-> **更新触发点。** 修改结构分块、统一长度门槛、页码识别、表格提取、exact、SimHash、结果 schema 或预算
-> 执行机制时，必须在同一变更中更新本文；具体参数和数据形状以代码与测试为权威。
+> **更新触发点。** 修改结构预处理、任一算法的匹配语义、分组、schema v4、运行目录或预算执行机制时，
+> 必须在同一变更中更新本文；参数和表结构以代码与测试为权威。
 
-旧基线把 HTML 表格当普通文本，重复标签会主导 SimHash；独立短句会直接进入 exact，页码也可能进入两类
-匹配。当前研究候选在进入 exact 和 similar 之前先区分原始 source block 与实际 match unit，解决这三类
-已观察到的结构噪声。
+同一批文书现在可以回答两类不同问题：`structured-simhash` 判断完整段落或表格行是否相似，
+`local-reuse` 不依赖段落边界，寻找两份连续正文中复用过的局部区间，并保存可以直接高亮的编辑操作。
+二者不会混入同一次运行，也不会把不同 metric 伪装成同一种“距离”。
 
-本文描述已经实现的研究机制，不是 GovDoc-SaaS 的产品契约。批准依据见 `../design/0007-structure-aware-matching.md`、
-`../design/0008-result-budget-seven-times.md` 和 `../design/0009-partial-html-table-recovery.md`。
+本文描述研究仓库已经实现的机制，不是 GovDoc-SaaS 的产品契约。选择和代价见
+`../design/0010-local-reuse-and-multi-algorithm-results.md`。
 
-## 1. 数据流
+## 1. 共同外壳和分叉位置
 
 ```mermaid
 flowchart LR
     A[只读 Markdown] --> B[结构识别]
-    B --> C[原始 source blocks]
-    B --> D[正文或表格行 match units]
-    D --> E[统一 8 字门槛]
-    E --> F[跨文档 exact]
-    E --> G[兼容 SimHash 与 MIH]
-    G --> H[完整汉明距离验真]
-    H --> I[代表中心分组]
-    C --> J[schema v3 SQLite]
-    F --> J
+    B --> C[source blocks]
+    B --> D[正文 / 表格行 match units]
+    D --> E{显式算法}
+    E -->|structured-simhash| F[完整 unit exact + SimHash / MIH]
+    E -->|local-reuse| G[连续 prose stream + Winnowing]
+    G --> H[位置链 + 有界局部对齐]
+    F --> I[代表中心分组]
+    H --> I
+    C --> J[schema v4 SQLite]
     I --> J
-    J --> K[v1/v2/v3 只读查看器]
+    J --> K[v1-v4 只读查看器]
 ```
 
-输入始终只读。敏感结果只写入被 Git 忽略的 `experiments/`；成功结果原子发布，失败结果清除数据库和临时
-证据，只留下不含原文的 `failure.json`。
+公共外壳负责输入安全、资源预算、原子发布、匿名 manifest 和 source block 存储。算法参数使用 tagged config
+分开校验；一次运行只接收一个 config。成功结果只进入与算法同名的父目录，失败时删除文本数据库和临时边，
+只留下不含原文的 `failure.json`。
 
-## 2. source block 和 match unit
+## 2. 共用结构预处理
 
-普通 Markdown 仍按空行形成 source block。完整 HTML `<table>...</table>` 即使内部有空行也形成一个块；
-Markdown 管道表格按连续表格区域识别。真实转换结果可能缺失闭合标签，因此下一个 `<tr>`、`td/th`、
-`</table>`、相邻 `<table>` 或文档结尾可以结束已经有显式起点但没有闭合标签的当前结构。这个恢复只确定边界，
-不把补出的标签送入匹配，也不跨入下一行或下一张表。
+普通 Markdown 仍按空行形成 source block。HTML 表格和 Markdown 管道表格识别为硬边界；边界可确定的残缺
+HTML 表格先恢复行结构，无法确定归属的表格内容不参与匹配。页码、版式噪声、非正文和解析失败块只保留为
+上下文，不产生 match unit。
 
-普通正文一个 source block 最多产生一个 prose match unit。表格逐行读取显式 `td/th` 单元格，去除标签、属性
-和空单元格，解码 HTML entity，按原顺序用单个空格连接可见内容；每个达到门槛的行产生一个 table-row
-match unit。纯空白行直接跳过。缺失闭合标签但边界可确定的表格记为 `html_table_recovered`；没有显式行或
-单元格起点、无法确定内容归属的部分才不匹配。任何失败都不回退为原始 HTML SimHash。
+正文经过既有 Markdown 清理和空白规范化。表格按行提取可见单元格文本，HTML 标签本身不参与 fingerprint。
+每个 unit 保留回到原始 Markdown code-point 区间的来源信息。
 
-每个表格行保存父 source block、0-based 原始行序号和覆盖整行的原文 span。完整原始表格只保存一次，查看器
-可以同时显示提取后的匹配文本和转义后的原始 Markdown。
+`structured-simhash` 继续使用统一 8 字门槛。`local-reuse` 在结构识别时保留非空短正文，以便相邻短段合并后
+形成足够长的连续区间；最终是否成立由它自己的 `min_match_chars` 判断。
 
-## 3. 统一过滤规则
+## 3. `structured-simhash`
 
-正文完成既有 Markdown 清理和空白规范化，表格完成行级提取后，统一按 Python Unicode code point 计数：
+这条路线保持已批准的结构感知候选语义：
+
+1. 相同 canonical text 跨至少两个文档时形成 exact item；
+2. 其余 unit 每种 canonical text 只计算一次兼容 64-bit 字符 bigram SimHash；
+3. 四分区 MIH 完整召回阈值内候选，再重新计算完整 Hamming 距离验真；
+4. 临时完整边图经确定性 star partition 分组，永久结果只保存代表到每个非代表成员的直接证据。
+
+迁移到 v4 后，fingerprint 仍是临时计算对象，不写入规范结果。证据写成方向为 `lower` 的
+`simhash_hamming` metric；算法 validator 从 item 文本重算 SimHash 和 Hamming，防止持久化数值被篡改。
+
+## 4. `local-reuse`
+
+### 4.1 连续文本流
+
+相邻的 prose match units 用一个规范空格连成连续流，所以匹配区间可以跨多个 Markdown 段落。遇到表格、
+被排除的结构块或文档边界立即断开。每个表格行是独立流，不会跨行或跨表连接。
+
+流中字符带有回到 source block 和原始 Markdown offset 的映射。一个 occurrence 因此可以包含多个有序
+source spans，查看器可把匹配区间和原始上下文分开显示。
+
+### 4.2 指纹和高频内容
+
+文本先产生固定字符长度的 64-bit rolling hashes，再用 robust Winnowing 选择局部最小值。相同指纹的 postings
+按文档和位置记录。普通 key 枚举完整跨文档组合；高频 key 不直接展开笛卡尔积，而是用相邻已选指纹及相对
+间距构造 context key 再分桶。
+
+仍超过单 key 预算的桶标为 common seed。common seed 不能单独发起位置链；已有非 common seed 确立相对
+对角线后，才使用排序位置和二分查找在预期对角线附近延伸。这样保留套话对已建立区间的帮助，同时接受
+“完全由 common seed 构成的复用区间可能漏掉”的已批准代价。
+
+manifest 分开记录 `seed_pair_upper_bound`、`context_seed_pair_upper_bound`、common key/occurrence、common
+延伸次数和 `seed_pairs_emitted`。common 延伸形成的实际 pair 也计入后者和 `max_seed_pairs`，未物化的理论组合
+不计入预算。
+
+### 4.3 位置链和规范 diff
+
+seed pair 只有在两端位置都向前、间距和对角漂移都在配置范围内时才连成链。链的包络进入 banded
+Smith-Waterman 局部编辑对齐；区间长度和编辑比例同时通过后才成为结果。被更长、更优区间双端包含的候选
+会被去重；保留下来的结果若在任一侧仍与其他结果相交，manifest 以 `overlapping_regions` 记录涉及的结果数，
+不把它们误当成互斥区间。
+
+对齐产生连续覆盖两端 item 文本的 `equal/replace/insert/delete` 操作。主要 metric 是方向为 `lower` 的
+`edit_ratio`，同时记录编辑数、两端长度、相同字符数和 coverage。算法 validator 检查操作连续性、文本语义、
+编辑数和比例；浏览器只渲染这些规范操作，不重新运行另一套 diff。
+
+## 5. schema v4 和分组不变量
+
+v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 unit 和变长局部区间。
+`match_groups/group_members` 表达 exact 或 similar；`evidence_edges/edge_metrics/group_evidence` 表达带方向的
+算法 metric；`alignment_ops` 只在局部复用证据中出现。
+
+公共 validator 至少保证：
+
+- exact group 只有一个去重 item，且 occurrence 跨至少两个文档；
+- similar group 至少两个 item，代表属于成员，每个非代表成员都有一条代表直连证据；
+- 每个持久化 match item 恰好属于一个 group，计算中没有成组的 item 会在发布前删除；
+- 每条证据存在跨文档 occurrence，且按 `lower/higher` 方向通过阈值；
+- source block、跨块 spans、字符串摘要和 SQLite 外键一致。
+
+历史 v1-v3 数据不迁移。查看器保留显式 legacy reader，并为 v4 使用独立查询分支；未知 v5 仍拒绝。
+
+## 6. 运行身份和适用边界
+
+新结果位于：
 
 ```text
-长度 < 8  → 不进入 exact，也不计算 fingerprint
-长度 = 8  → 保留
+experiments/results/
+├── structured-simhash/<run>/
+└── local-reuse/<run>/
 ```
 
-完整块匹配 `第 N 页 共 M 页` 的高置信页码，以及纯标点或清理后为空的块，也不产生 occurrence。它们仍作为
-source block 出现在上下文中。规则锚定完整块，不会因为正文局部引用页码而删除整段正文。
+同一输入的 sibling 运行共享匿名 `comparison_id`。查看器只有在 comparison ID、case ID 和文档摘要集合都一致
+时才提供算法切换，不按文件名或时间猜测。
 
-## 4. exact、similar 和证据
-
-跨至少两个文档具有相同 canonical text 的 match unit 形成 exact group。其余文本每个 canonical 只计算一次
-旧兼容 64-bit 字符 bigram SimHash；四分区 MIH 召回候选，再以完整汉明距离验真。
-
-完整通过边临时写入 SQLite。分组继续使用确定性代表中心 star partition，永久结果只保留每个非代表成员到
-代表的直接证据。结构候选没有改变 SimHash、MIH、阈值或分组定义，变化只来自进入匹配前的文本粒度和过滤。
-
-## 5. schema v3 与查看器
-
-schema v2 已新增 `source_blocks`，occurrence 保存父 source block、source unit 序号和 `prose/table_row` 类型。
-schema v3 保持这些关系，只增加 `html_table_recovered` source block 类型，并把 strings SHA-256 从 64 字符
-十六进制压缩为等价的 32 字节 BLOB。历史结果不迁移。
-
-查看器显式支持 v1、v2 和 v3。普通表格 occurrence 显示“表格 · 已提取第 N 行用于匹配”，恢复表格显示
-“表格 · 修复后提取”；上方文本是参与匹配的提取内容，上下文是原始 Markdown 纯文本。React 不把客户 HTML
-插入 DOM 执行。未知 schema 仍拒绝。
-
-## 6. 工程边界
-
-动态结果预算是 `max(5 MiB, 7 × 输入 Markdown 字节数)`，同时受 100 MiB 绝对上限约束。SQLite 使用紧凑的
-结果内局部 ID、每表格行一个 span 和不改变逻辑 schema 的 `WITHOUT ROWID` 关系表控制来源映射开销。
-
-七个真实用例各一次均在 300 秒、4 GiB、结果和分页预算内完成。单轮运行只能证明当前数据上的规则与工程
-包络，不构成稳定性能分布，更不证明剩余匹配具有律师复核价值。当前未做业务 precision/recall 标注，也未
-决定 GovDoc-SaaS 的接口、权限、任务调度或默认算法。局部恢复的实测数据见
-`../reference/partial-html-table-recovery-benchmark-2026-08-14.md`。
+两条路线当前都只是研究候选。SimHash 适合完整结构单元的相似关系；局部复用适合跨段落复制、局部增删改的
+证据定位。Winnowing 不保证召回深度改写、密集 OCR 错误或完全 common-seed 区间。未完成律师双轴标注前，
+运行成功和候选数量不能解释为“精度更高”或“应替换另一算法”。

@@ -74,6 +74,7 @@ export function getContext(
   runId: string,
   documentId: string,
   blockIndex: number,
+  occurrenceId?: number,
   expandedBlock?: number,
 ): Promise<ContextResult> {
   const params = new URLSearchParams({
@@ -81,6 +82,7 @@ export function getContext(
     block_index: String(blockIndex),
     radius: "2",
   });
+  if (occurrenceId !== undefined) params.set("occurrence_id", String(occurrenceId));
   if (expandedBlock !== undefined) params.set("expanded_block", String(expandedBlock));
   return request(`/api/runs/${encodeURIComponent(runId)}/context?${params.toString()}`);
 }

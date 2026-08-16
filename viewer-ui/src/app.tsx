@@ -60,6 +60,7 @@ function RunList({ onOpen }: { onOpen: (runId: string) => void }) {
   const [selectedDate, setSelectedDate] = useState("");
   const [selectedCase, setSelectedCase] = useState("");
   const [selectedVersion, setSelectedVersion] = useState("");
+  const [selectedAlgorithm, setSelectedAlgorithm] = useState("");
   const [selectedRunId, setSelectedRunId] = useState("");
 
   useEffect(() => {
@@ -74,11 +75,16 @@ function RunList({ onOpen }: { onOpen: (runId: string) => void }) {
   const cases = uniqueValues(dateRuns.map(runCaseKey)).sort(compareUnknownLastAsc);
   const activeCase = cases.includes(selectedCase) ? selectedCase : (cases[0] ?? "");
   const caseRuns = dateRuns.filter((run) => runCaseKey(run) === activeCase);
-  const versions = uniqueValues(caseRuns.map(runVersionKey)).sort(compareVersionKeys);
+  const algorithms = uniqueValues(caseRuns.map(runAlgorithmKey)).sort();
+  const activeAlgorithm = algorithms.includes(selectedAlgorithm)
+    ? selectedAlgorithm
+    : (algorithms[0] ?? "");
+  const algorithmRuns = caseRuns.filter((run) => runAlgorithmKey(run) === activeAlgorithm);
+  const versions = uniqueValues(algorithmRuns.map(runVersionKey)).sort(compareVersionKeys);
   const activeVersion = versions.includes(selectedVersion)
     ? selectedVersion
     : (versions[0] ?? "");
-  const candidateRuns = caseRuns
+  const candidateRuns = algorithmRuns
     .filter((run) => runVersionKey(run) === activeVersion)
     .sort(compareRunsNewestFirst);
   const selectedRun =
@@ -123,6 +129,7 @@ function RunList({ onOpen }: { onOpen: (runId: string) => void }) {
                   setSelectedDate(event.target.value);
                   setSelectedCase("");
                   setSelectedVersion("");
+                  setSelectedAlgorithm("");
                   setSelectedRunId("");
                 }}
               >
@@ -139,6 +146,7 @@ function RunList({ onOpen }: { onOpen: (runId: string) => void }) {
                 onChange={(event) => {
                   setSelectedCase(event.target.value);
                   setSelectedVersion("");
+                  setSelectedAlgorithm("");
                   setSelectedRunId("");
                 }}
               >
@@ -146,6 +154,22 @@ function RunList({ onOpen }: { onOpen: (runId: string) => void }) {
                   <option key={caseSequence} value={caseSequence}>
                     {formatCaseSequence(caseSequence, dateRuns)}
                   </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              <span>算法</span>
+              <select
+                aria-label="算法"
+                value={activeAlgorithm}
+                onChange={(event) => {
+                  setSelectedAlgorithm(event.target.value);
+                  setSelectedVersion("");
+                  setSelectedRunId("");
+                }}
+              >
+                {algorithms.map((algorithm) => (
+                  <option key={algorithm} value={algorithm}>{formatAlgorithm(algorithm)}</option>
                 ))}
               </select>
             </label>
@@ -324,9 +348,29 @@ function ViewerPage({ route }: { route: Route }) {
             <h1>{overview.run.case_id}</h1>
           </div>
           <div className="header-facts">
+            {overview.comparison_runs.length > 1 ? (
+              <label className="algorithm-switch">
+                <span>算法结果</span>
+                <select
+                  aria-label="算法结果"
+                  value={runId}
+                  onChange={(event) => pushRoute({
+                    runId: event.target.value,
+                    category: route.category,
+                    groupId: null,
+                  })}
+                >
+                  {overview.comparison_runs.map((run) => (
+                    <option key={run.run_id} value={run.run_id}>
+                      {formatAlgorithm(run.algorithm_id ?? "unknown")}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : <span>{formatAlgorithm(overview.run.algorithm_id ?? "unknown")}</span>}
             <span>{overview.database_counts.documents} 份文档</span>
             <span>{formatSeconds(overview.manifest.elapsed_seconds)}</span>
-            <span>schema {String(overview.manifest.algorithms.result_schema ?? "—")}</span>
+            <span>schema {String(overview.manifest.algorithm.result_schema ?? "—")}</span>
           </div>
         </div>
         <span className="safety-badge compact">只读</span>
@@ -340,10 +384,9 @@ function ViewerPage({ route }: { route: Route }) {
         <Metric label="候选 pair" value={overview.manifest.counts.candidate_pairs ?? 0} />
         <Metric label="峰值内存" value={formatBytes(overview.manifest.peak_rss_bytes)} />
         <div className="config-note">
-          <span>Hamming ≤ {overview.manifest.config.hamming_threshold ?? "—"}</span>
+          <span>{algorithmConfigSummary(overview)}</span>
           <span>
-            最短 {overview.manifest.config.min_match_chars
-              ?? overview.manifest.config.min_similar_chars
+            最短 {overview.manifest.config.algorithm.min_match_chars
               ?? "—"} 字
           </span>
         </div>
@@ -507,7 +550,11 @@ function GroupItem({
     <button className={`group-item ${active ? "active" : ""}`} onClick={onClick}>
       <div className="group-id-row">
         <span className="mono">{group.group_id}</span>
-        {category === "similar" && <span className="distance">d ≤ {group.max_distance}</span>}
+        {category === "similar" && (
+          <span className="distance">
+            {metricLabel(group.primary_metric)} {formatMetric(group.max_primary_value ?? group.max_distance)}
+          </span>
+        )}
       </div>
       <p>{group.text_preview ?? group.representative_preview}</p>
       <div className="group-facts">
@@ -616,18 +663,32 @@ function SimilarView({
           </button>
         </div>
         <div className="evidence-pill">
-          <span>SimHash Hamming</span>
-          <strong>{member.evidence?.distance} / {member.evidence?.threshold}</strong>
+          <span>
+            {member.evidence?.metric_label
+              ?? metricLabel(member.evidence?.primary_metric ?? member.evidence?.metric)}
+            {member.evidence?.metrics?.aligned_chars !== undefined
+              ? ` · ${member.evidence.metrics.aligned_chars} 字`
+              : ""}
+          </span>
+          <strong>
+            {formatMetric(member.evidence?.primary_value ?? member.evidence?.distance)}
+            {metricDirection(member.evidence)}
+            {formatMetric(member.evidence?.threshold)}
+          </strong>
         </div>
       </div>
       <div className="text-comparison">
-        <TextPanel
+        <AlignedTextPanel
           title={`代表 · ${documentSources(representative.occurrences, documentLabels)}`}
           text={detail.representative_text}
+          evidence={member.evidence}
+          side={evidenceSide(member.evidence, representative)}
         />
-        <TextPanel
+        <AlignedTextPanel
           title={`成员 · ${documentSources(member.occurrences, documentLabels)}`}
           text={member.text}
+          evidence={member.evidence}
+          side={evidenceSide(member.evidence, member)}
         />
       </div>
       <div className="context-comparison">
@@ -742,7 +803,12 @@ function ContextPanel({ runId, occurrence }: { runId: string; occurrence: Occurr
     setContext(null);
     setError(null);
     const targetBlockIndex = contextBlockIndex(occurrence);
-    getContext(runId, occurrence.document_id, targetBlockIndex)
+    getContext(
+      runId,
+      occurrence.document_id,
+      targetBlockIndex,
+      occurrence.occurrence_id,
+    )
       .then((result) => {
         if (active && version === requestVersion.current) setContext(result);
       })
@@ -761,6 +827,7 @@ function ContextPanel({ runId, occurrence }: { runId: string; occurrence: Occurr
         runId,
         occurrence.document_id,
         contextBlockIndex(occurrence),
+        occurrence.occurrence_id,
         blockIndex,
       );
       if (version === requestVersion.current) setContext(result);
@@ -837,6 +904,39 @@ function TextPanel({ title, text }: { title: string; text: string }) {
   );
 }
 
+function AlignedTextPanel({
+  title,
+  text,
+  evidence,
+  side,
+}: {
+  title: string;
+  text: string;
+  evidence: SimilarMember["evidence"];
+  side: "left" | "right";
+}) {
+  const ops = evidence?.alignment_ops ?? [];
+  if (ops.length === 0) return <TextPanel title={title} text={text} />;
+  return (
+    <section className="text-panel">
+      <h3>{title}</h3>
+      <div className="document-text alignment-text">
+        {ops.map((op, index) => {
+          const start = side === "left" ? op.left_start : op.right_start;
+          const end = side === "left" ? op.left_end : op.right_end;
+          if (start === end) return null;
+          const displayOp = side === "right" && op.op === "insert"
+            ? "insert"
+            : side === "left" && op.op === "delete"
+              ? "delete"
+              : op.op;
+          return <mark className={`alignment-${displayOp}`} key={`${index}-${start}`}>{text.slice(start, end)}</mark>;
+        })}
+      </div>
+    </section>
+  );
+}
+
 function Metric({ label, value }: { label: string; value: number | string }) {
   return (
     <div className="metric">
@@ -888,6 +988,10 @@ function runVersionKey(run: RunRecord): string {
   return run.version === null ? UNVERSIONED : `v:${run.version}`;
 }
 
+function runAlgorithmKey(run: RunRecord): string {
+  return run.algorithm_id ?? "unknown";
+}
+
 function compareUnknownLastDesc(left: string, right: string): number {
   if (left.startsWith("__")) return right.startsWith("__") ? 0 : 1;
   if (right.startsWith("__")) return -1;
@@ -936,6 +1040,46 @@ function formatRunOption(run: RunRecord): string {
     ? date.toLocaleTimeString("zh-CN", { hour12: false })
     : "时间未知";
   return `${series} · ${repeat} · ${time}`;
+}
+
+function formatAlgorithm(value: string): string {
+  if (value === "structured-simhash") return "结构化 SimHash";
+  if (value === "local-reuse") return "局部复用";
+  return "历史 / 未知算法";
+}
+
+function metricLabel(value: string | undefined): string {
+  if (value === "simhash_hamming") return "SimHash Hamming";
+  if (value === "edit_ratio") return "编辑比例";
+  return value ?? "证据指标";
+}
+
+function formatMetric(value: number | undefined): string {
+  if (value === undefined || value === null) return "—";
+  return Number.isInteger(value) ? String(value) : value.toFixed(3);
+}
+
+function metricDirection(evidence: SimilarMember["evidence"]): string {
+  if (evidence?.score_direction === "lower") return " ≤ ";
+  if (evidence?.score_direction === "higher") return " ≥ ";
+  return " / ";
+}
+
+function algorithmConfigSummary(overview: Overview): string {
+  const config = overview.manifest.config.algorithm;
+  if (overview.run.algorithm_id === "local-reuse") {
+    return `编辑比例 ≤ ${config.max_edit_ratio ?? "—"}`;
+  }
+  return `Hamming ≤ ${config.hamming_threshold ?? "—"}`;
+}
+
+function evidenceSide(
+  evidence: SimilarMember["evidence"],
+  member: SimilarMember,
+): "left" | "right" {
+  const itemId = member.item_id ?? member.canonical_string_id;
+  const left = evidence?.left_item_id ?? evidence?.left_string_id;
+  return itemId === left ? "left" : "right";
 }
 
 function documentLabel(

@@ -9,6 +9,9 @@ const run = {
   available: true,
   error: null,
   case_id: "synthetic-viewer",
+  comparison_id: "cmp-synthetic-viewer",
+  algorithm_id: "structured-simhash",
+  result_schema: 4,
   started_at: "2026-08-13T10:00:00+00:00",
   document_count: 2,
   exact_group_count: 1,
@@ -28,6 +31,46 @@ function json(value: unknown): Promise<Response> {
   return Promise.resolve(new Response(JSON.stringify(value), { status: 200 }));
 }
 
+function overviewPayload(overrides: Record<string, unknown> = {}) {
+  return {
+    run,
+    comparison_runs: [run],
+    manifest: {
+      schema_version: 2,
+      case_id: run.case_id,
+      comparison_id: run.comparison_id,
+      status: "completed",
+      started_at: run.started_at,
+      elapsed_seconds: 1.25,
+      peak_rss_bytes: 1024,
+      counts: { candidate_pairs: 1 },
+      sizes: { result_bytes: 4096 },
+      config: {
+        algorithm: { hamming_threshold: 10, min_match_chars: 8 },
+        limits: { timeout_seconds: 300 },
+      },
+      algorithm: {
+        id: "structured-simhash",
+        version: "structured-simhash-v1",
+        result_schema: 4,
+      },
+      git: { commit: run.git_commit, dirty: false },
+    },
+    database_counts: {
+      documents: 2,
+      occurrences: 4,
+      exact_groups: 1,
+      similar_groups: 1,
+      evidence_edges: 1,
+    },
+    document_labels: {
+      d0001: "真实文档甲.md",
+      d0002: "真实文档乙.md",
+    },
+    ...overrides,
+  };
+}
+
 describe("result viewer", () => {
   beforeEach(() => {
     window.history.replaceState({}, "", "/");
@@ -39,32 +82,7 @@ describe("result viewer", () => {
           return json({ page: 1, page_size: 100, total: 1, has_more: false, items: [run] });
         }
         if (url === "/api/runs/sample-run") {
-          return json({
-            run,
-            manifest: {
-              case_id: run.case_id,
-              status: "completed",
-              started_at: run.started_at,
-              elapsed_seconds: 1.25,
-              peak_rss_bytes: 1024,
-              counts: { candidate_pairs: 1 },
-              sizes: { result_bytes: 4096 },
-              config: { hamming_threshold: 10, min_similar_chars: 8 },
-              algorithms: { result_schema: 1 },
-              git: { commit: run.git_commit, dirty: false },
-            },
-            database_counts: {
-              documents: 2,
-              occurrences: 4,
-              exact_groups: 1,
-              similar_groups: 1,
-              evidence_edges: 1,
-            },
-            document_labels: {
-              d0001: "真实文档甲.md",
-              d0002: "真实文档乙.md",
-            },
-          });
+          return json(overviewPayload());
         }
         if (url.includes("/groups?") && url.includes("category=exact")) {
           return json({
@@ -388,5 +406,90 @@ describe("result viewer", () => {
 
     const alert = await screen.findByRole("alert");
     expect(within(alert).getByText("目录不可读")).toBeVisible();
+  });
+
+  it("renders normative local alignment operations without recalculating diff", async () => {
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/groups/similar/similar-000001")) {
+        return json({
+          category: "similar",
+          group_id: "similar-000001",
+          representative_string_id: 2,
+          representative_text: "共同条款按时提交",
+          char_length: 8,
+          members: [
+            {
+              item_id: 2,
+              canonical_string_id: 2,
+              text: "共同条款按时提交",
+              char_length: 8,
+              is_representative: true,
+              evidence: null,
+              occurrences: [{ occurrence_id: 3, document_id: "d0001", block_index: 0, source_block_index: 0, source_spans: [] }],
+            },
+            {
+              item_id: 3,
+              canonical_string_id: 3,
+              text: "共同条款及时提交",
+              char_length: 8,
+              is_representative: false,
+              evidence: {
+                left_item_id: 2,
+                right_item_id: 3,
+                left_string_id: 2,
+                right_string_id: 3,
+                metric: "edit_ratio",
+                primary_metric: "edit_ratio",
+                distance: 0.125,
+                primary_value: 0.125,
+                threshold: 0.25,
+                score_direction: "lower",
+                metrics: { aligned_chars: 8, edit_count: 1 },
+                alignment_ops: [
+                  { op: "equal", left_start: 0, left_end: 4, right_start: 0, right_end: 4 },
+                  { op: "replace", left_start: 4, left_end: 5, right_start: 4, right_end: 5 },
+                  { op: "equal", left_start: 5, left_end: 8, right_start: 5, right_end: 8 },
+                ],
+              },
+              occurrences: [{ occurrence_id: 4, document_id: "d0002", block_index: 0, source_block_index: 0, source_spans: [] }],
+            },
+          ],
+        });
+      }
+      return baseFetch(input, init);
+    });
+    window.history.replaceState({}, "", "/runs/sample-run/similar/similar-000001");
+    render(<App />);
+
+    expect(await screen.findByText(/^编辑比例/)).toBeVisible();
+    expect(screen.getByText("按", { selector: ".alignment-replace" })).toBeVisible();
+    expect(screen.getByText("及", { selector: ".alignment-replace" })).toBeVisible();
+    expect(screen.getByText("0.125 ≤ 0.250")).toBeVisible();
+  });
+
+  it("switches only between server-verified sibling algorithm runs", async () => {
+    const user = userEvent.setup();
+    const localRun = {
+      ...run,
+      run_id: "local-reuse:local-v1-run",
+      algorithm_id: "local-reuse",
+    };
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === "/api/runs/sample-run") {
+        return json(overviewPayload({ comparison_runs: [run, localRun] }));
+      }
+      return baseFetch(input, init);
+    });
+    window.history.replaceState({}, "", "/runs/sample-run/exact/exact-000001");
+    render(<App />);
+
+    await screen.findByLabelText("算法结果");
+    await user.selectOptions(screen.getByLabelText("算法结果"), localRun.run_id);
+    await waitFor(() => expect(decodeURIComponent(window.location.pathname)).toBe(
+      "/runs/local-reuse:local-v1-run/exact/exact-000001",
+    ));
   });
 });

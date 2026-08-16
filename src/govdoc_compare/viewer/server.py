@@ -150,6 +150,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             )
         return {
             "run": record.as_dict(),
+            "comparison_runs": self.server.catalog.comparison_runs(run_id),
             "manifest": manifest,
             "database_counts": counts,
             "document_labels": document_labels,
@@ -191,6 +192,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
                 _query_int(query, "block_index"),
                 radius=_query_int(query, "radius", 2),
                 expanded_block=_optional_query_int(query, "expanded_block"),
+                occurrence_id=_optional_query_int(query, "occurrence_id"),
             )
         finally:
             reader.close()

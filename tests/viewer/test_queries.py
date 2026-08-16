@@ -13,6 +13,7 @@ def test_queries_page_detail_and_context(tmp_path) -> None:
         exact = reader.fetch_group_page("exact", page_size=20)
         similar = reader.fetch_group_page("similar", page_size=20, sort="distance_desc")
         assert exact["total"] == 1
+        assert exact["items"][0]["item_kind"] == "structured_unit"
         assert exact["items"][0]["text_preview"] == "共同条款内容足够"
         assert similar["items"][0]["max_distance"] == 3
 
@@ -28,6 +29,11 @@ def test_queries_page_detail_and_context(tmp_path) -> None:
         assert len(detail["members"]) == 3
         assert detail["members"][0]["is_representative"] is True
         assert detail["members"][1]["evidence"]["distance"] == 2
+        assert (
+            detail["members"][1]["evidence"]["evidence_type"]
+            == "score_evidence"
+        )
+        assert detail["members"][1]["evidence"]["metric_label"] == "SimHash Hamming"
         assert detail["members"][1]["occurrences"][0]["document_id"] == "d0002"
         assert detail["members"][2]["evidence"]["distance"] == 3
 

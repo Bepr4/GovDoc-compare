@@ -9,7 +9,7 @@ from govdoc_compare.errors import ResultInvariantError
 from govdoc_compare.models import EvidenceEdge, SimilarGroupSpec
 
 
-Priority = tuple[int, str, int]
+Priority = tuple[int | str, ...]
 
 
 def build_star_groups(

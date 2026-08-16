@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from govdoc_compare.config import CompareConfig
+from govdoc_compare.config import LocalReuseConfig, RunLimits, StructuredSimHashConfig
 from govdoc_compare.errors import (
     BudgetExceededError,
     CompareError,
@@ -27,6 +27,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--case-id", required=True)
     run_parser.add_argument(
+        "--algorithm",
+        required=True,
+        choices=("structured-simhash", "local-reuse"),
+    )
+    run_parser.add_argument("--comparison-id", required=True)
+    run_parser.add_argument(
         "--input",
         action="append",
         required=True,
@@ -34,7 +40,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="repeat for every input document",
     )
     run_parser.add_argument("--output", required=True, type=Path)
-    run_parser.add_argument("--hamming-threshold", type=int, default=10)
+    run_parser.add_argument("--hamming-threshold", type=int)
+    run_parser.add_argument("--kgram-chars", type=int)
+    run_parser.add_argument("--window-hashes", type=int)
+    run_parser.add_argument("--min-match-chars", type=int)
+    run_parser.add_argument("--max-seed-gap-chars", type=int)
+    run_parser.add_argument("--max-diagonal-drift-chars", type=int)
+    run_parser.add_argument("--alignment-band-chars", type=int)
+    run_parser.add_argument("--max-edit-ratio", type=float)
+    run_parser.add_argument("--max-seed-pair-product-per-key", type=int)
+    run_parser.add_argument("--max-seed-pairs", type=int)
+    run_parser.add_argument("--max-alignment-candidates", type=int)
     run_parser.add_argument("--timeout-seconds", type=float, default=300.0)
     return parser
 
@@ -47,15 +63,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         documents = [_parse_input(value) for value in args.input]
-        config = CompareConfig(
-            hamming_threshold=args.hamming_threshold,
-            timeout_seconds=args.timeout_seconds,
-        )
+        algorithm = _algorithm_config(args, parser)
         summary = run_compare(
             documents,
             args.output,
-            config,
             case_id=args.case_id,
+            comparison_id=args.comparison_id,
+            limits=RunLimits(timeout_seconds=args.timeout_seconds),
+            algorithm=algorithm,
         )
     except InvalidInputError as exc:
         _print_error(exc)
@@ -74,6 +89,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         json.dumps(
             {
                 "case_id": summary.case_id,
+                "comparison_id": args.comparison_id,
+                "algorithm_id": args.algorithm,
                 "status": summary.status,
                 "output": str(summary.output_dir),
                 "counts": dict(summary.counts),
@@ -89,6 +106,39 @@ def _parse_input(value: str) -> InputDocument:
     if not separator or not document_id or not path:
         raise InvalidInputError("input must use DOCUMENT_ID=PATH")
     return InputDocument(document_id=document_id, path=Path(path))
+
+
+def _algorithm_config(args: argparse.Namespace, parser: argparse.ArgumentParser):
+    local_names = (
+        "kgram_chars",
+        "window_hashes",
+        "min_match_chars",
+        "max_seed_gap_chars",
+        "max_diagonal_drift_chars",
+        "alignment_band_chars",
+        "max_edit_ratio",
+        "max_seed_pair_product_per_key",
+        "max_seed_pairs",
+        "max_alignment_candidates",
+    )
+    if args.algorithm == "structured-simhash":
+        supplied_local = [name for name in local_names if getattr(args, name) is not None]
+        if supplied_local:
+            parser.error("local-reuse parameters cannot be used with structured-simhash")
+        return StructuredSimHashConfig(
+            hamming_threshold=(
+                args.hamming_threshold
+                if args.hamming_threshold is not None
+                else StructuredSimHashConfig().hamming_threshold
+            )
+        )
+    if args.hamming_threshold is not None:
+        parser.error("--hamming-threshold cannot be used with local-reuse")
+    missing = [name for name in local_names if getattr(args, name) is None]
+    if missing:
+        flags = ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+        parser.error(f"local-reuse requires explicit parameters: {flags}")
+    return LocalReuseConfig(**{name: getattr(args, name) for name in local_names})
 
 
 def _print_error(error: CompareError) -> None:
