@@ -111,6 +111,19 @@ conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
 `structured-simhash` 结果形成可切换 sibling。只有 `004-2` 的两套完成运行通过 comparison/case/摘要校验，
 查看器返回两个 sibling。单轮结果只能说明当前工程包络与性能，不能代替文本关系质量或律师复核价值评估。
 
+首轮三个 `structured-simhash` 结果预算失败的根因是：v4 在删除未成组 item 后没有压实 SQLite，物理文件仍
+包含 freelist 空闲页，而预算按整个文件大小计算。发布流程增加 `VACUUM` 后，使用相同算法参数、300 秒时间
+预算和 7 倍结果预算，以 `--output-prefix compact-retry` 各重跑一次：
+
+| 用例 | 结果 | 耗时 | 压实后结果 / 预算 |
+|---|---|---:|---:|
+| `002-21` | 成功 | 115.84 秒 | 86,450,176 / 104,857,600 B |
+| `003-10` | 成功 | 55.01 秒 | 52,592,640 / 67,533,725 B |
+| `006-3` | 成功 | 4.65 秒 | 6,791,168 / 8,226,582 B |
+
+三个完成数据库的 `PRAGMA freelist_count` 均为 0，`PRAGMA integrity_check` 均为 `ok`。这证明失败属于结果
+文件生命周期缺陷，不需要放宽已批准的 7 倍动态预算；首次失败记录仍保留，不把修复后的重跑冒充原运行成功。
+
 ## 5. 失败判断
 
 | 退出码 | 含义 |

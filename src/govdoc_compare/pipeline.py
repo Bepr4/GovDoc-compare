@@ -215,7 +215,7 @@ def run_compare(
                 storage.connection,
                 expected_threshold=config.max_edit_ratio,
             )
-        storage.checkpoint_and_close()
+        storage.compact_and_close()
         storage = None
 
         result_bytes = result_path.stat().st_size

@@ -717,10 +717,13 @@ class ResultStorage:
         else:
             raise ResultInvariantError("result mixes algorithm verifiers")
 
-    def checkpoint_and_close(self) -> None:
+    def compact_and_close(self) -> None:
+        """Publish a compact main database without deleted-page slack."""
+
         self.connection.commit()
         self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         self.connection.execute("PRAGMA journal_mode = DELETE")
+        self.connection.execute("VACUUM")
         self.connection.close()
 
     def close(self) -> None:

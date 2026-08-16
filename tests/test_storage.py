@@ -112,7 +112,7 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
         threshold=10,
     )
     storage.validate()
-    storage.checkpoint_and_close()
+    storage.compact_and_close()
 
     connection = sqlite3.connect(database)
     try:
@@ -157,6 +157,36 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
         {"source_block_id": "source-d0001-1", "start": 2, "end": 14}
     ]
     reader.close()
+
+
+def test_storage_compact_and_close_reclaims_deleted_pages(tmp_path) -> None:
+    database = tmp_path / "compact.sqlite3"
+    storage = ResultStorage(database)
+    storage.connection.execute("CREATE TABLE compaction_probe(payload BLOB)")
+    storage.connection.executemany(
+        "INSERT INTO compaction_probe VALUES (?)",
+        ((b"x" * 4096,) for _ in range(512)),
+    )
+    storage.connection.commit()
+    storage.connection.execute("DROP TABLE compaction_probe")
+    storage.connection.commit()
+    storage.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    size_before = database.stat().st_size
+    free_pages_before = int(
+        storage.connection.execute("PRAGMA freelist_count").fetchone()[0]
+    )
+    assert free_pages_before > 0
+
+    storage.compact_and_close()
+
+    assert database.stat().st_size < size_before
+    connection = sqlite3.connect(database)
+    try:
+        assert connection.execute("PRAGMA freelist_count").fetchone() == (0,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+    finally:
+        connection.close()
 
 
 def test_storage_validation_rejects_exact_occurrence_with_wrong_canonical(

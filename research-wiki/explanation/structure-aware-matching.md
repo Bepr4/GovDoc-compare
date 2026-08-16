@@ -105,6 +105,9 @@ v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 
 - 每条证据存在跨文档 occurrence，且按 `lower/higher` 方向通过阈值；
 - source block、跨块 spans、字符串摘要和 SQLite 外键一致。
 
+删除未成组 item 后，writer 先截断 WAL、切回 DELETE journal，再执行 `VACUUM` 压实主库。结果字节预算检查
+只读取压实后的最终 `result.sqlite3` 物理大小，不能把 SQLite freelist 中已删除记录占用的空闲页算成规范结果。
+
 历史 v1-v3 数据不迁移。查看器保留显式 legacy reader，并为 v4 使用独立查询分支；未知 v5 仍拒绝。
 
 ## 6. 运行身份和适用边界
