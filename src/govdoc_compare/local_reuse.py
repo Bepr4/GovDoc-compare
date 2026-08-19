@@ -672,14 +672,18 @@ def _remove_dominated(regions: Sequence[ReuseRegion]) -> tuple[list[ReuseRegion]
         ),
     )
     kept: list[ReuseRegion] = []
+    kept_by_stream_pair: dict[tuple[int, int], list[ReuseRegion]] = defaultdict(list)
     for region in ordered:
+        stream_pair = (region.left_stream, region.right_stream)
+        comparable = kept_by_stream_pair[stream_pair]
         if any(
             _contains(existing, region)
             and existing.edit_ratio <= region.edit_ratio
-            for existing in kept
+            for existing in comparable
         ):
             continue
         kept.append(region)
+        comparable.append(region)
     kept.sort(
         key=lambda value: (
             value.left_stream,

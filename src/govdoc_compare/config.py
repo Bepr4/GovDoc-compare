@@ -12,8 +12,8 @@ SIMHASH_VERSION = "char-bigram-md5le64-v1"
 STRUCTURED_SIMHASH_VERSION = "structured-simhash-v1"
 MIH_VERSION = "mih-4x16-v1"
 GROUPING_VERSION = "maximal-matching-star-v1"
-LOCAL_REUSE_VERSION = "local-reuse-v1"
-LOCAL_TEXT_STREAM_VERSION = "structured-continuous-v1"
+LOCAL_REUSE_VERSION = "local-reuse-v2"
+LOCAL_TEXT_STREAM_VERSION = "structured-continuous-v2"
 LOCAL_GROUPING_VERSION = "maximal-matching-star-v2"
 WINNOWING_VERSION = "robust-winnowing-64-v1"
 ALIGNMENT_VERSION = "banded-local-edit-v1"
@@ -90,6 +90,7 @@ class StructuredSimHashConfig:
 class LocalReuseConfig:
     """Configuration owned only by the local text-reuse algorithm."""
 
+    stream_scope: Literal["all", "prose"]
     kgram_chars: int
     window_hashes: int
     min_match_chars: int
@@ -103,6 +104,8 @@ class LocalReuseConfig:
     algorithm_id: Literal["local-reuse"] = field(default="local-reuse", init=False)
 
     def validate(self) -> None:
+        if self.stream_scope not in {"all", "prose"}:
+            raise ValueError("stream_scope must be all or prose")
         if self.kgram_chars < 2:
             raise ValueError("kgram_chars must be at least 2")
         if self.window_hashes < 1:

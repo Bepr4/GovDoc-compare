@@ -72,6 +72,8 @@ def test_benchmark_continues_after_failure_and_keeps_only_safe_diagnostics(
             "structured-simhash",
             "--algorithm",
             "local-reuse",
+            "--stream-scope",
+            "all",
             "--kgram-chars",
             "16",
             "--window-hashes",
@@ -118,6 +120,7 @@ def test_benchmark_continues_after_failure_and_keeps_only_safe_diagnostics(
     assert calls[0][calls[0].index("--max-blocks") + 1] == "100000"
     assert "--no-timeout" not in calls[0]
     assert "--no-result-byte-limit" not in calls[0]
+    assert calls[1][calls[1].index("--stream-scope") + 1] == "all"
 
 
 def test_benchmark_forwards_explicit_unbounded_run_limits(

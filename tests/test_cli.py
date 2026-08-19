@@ -141,6 +141,8 @@ def test_cli_local_reuse_requires_every_parameter_and_rejects_hamming(
         [
             "--hamming-threshold",
             "10",
+            "--stream-scope",
+            "all",
             "--kgram-chars",
             "4",
             "--window-hashes",
@@ -175,6 +177,7 @@ def test_cli_passes_the_complete_local_configuration(tmp_path, monkeypatch) -> N
     output = tmp_path / "experiments" / "results" / "local-reuse" / "output"
     arguments[output_index] = str(output)
     values = {
+        "stream_scope": "prose",
         "kgram_chars": 4,
         "window_hashes": 3,
         "min_match_chars": 12,

@@ -36,6 +36,7 @@ from govdoc_compare.winnowing import fingerprint_text
 
 def _config(**overrides) -> LocalReuseConfig:
     values = {
+        "stream_scope": "all",
         "kgram_chars": 4,
         "window_hashes": 3,
         "min_match_chars": 12,
@@ -230,7 +231,9 @@ def test_stream_builder_joins_prose_but_keeps_table_rows_as_hard_boundaries() ->
         for block in parsed.source_blocks
     }
 
-    streams = build_local_streams("d0001", source, parsed, source_ids)
+    streams = build_local_streams(
+        "d0001", source, parsed, source_ids, stream_scope="all"
+    )
 
     assert [stream.unit_kind for stream in streams] == [
         "prose",
@@ -240,6 +243,29 @@ def test_stream_builder_joins_prose_but_keeps_table_rows_as_hard_boundaries() ->
     assert streams[0].text == "第一段连续正文内容 第二段继续正文内容"
     assert streams[1].text == "独立表格行内容"
     assert streams[2].text == "表格之后正文内容"
+
+
+def test_prose_stream_scope_skips_tables_without_joining_across_them() -> None:
+    source = (
+        "表格之前第一段正文\n\n表格之前第二段正文\n\n"
+        "<table><tr><td>独立表格行内容</td></tr></table>\n\n"
+        "表格之后正文内容"
+    )
+    parsed = parse_structured_blocks(source, min_match_chars=1)
+    source_ids = {
+        block.source_block_index: f"d0001-s{block.source_block_index:05d}"
+        for block in parsed.source_blocks
+    }
+
+    streams = build_local_streams(
+        "d0001", source, parsed, source_ids, stream_scope="prose"
+    )
+
+    assert [stream.unit_kind for stream in streams] == ["prose", "prose"]
+    assert [stream.text for stream in streams] == [
+        "表格之前第一段正文 表格之前第二段正文",
+        "表格之后正文内容",
+    ]
 
 
 def test_high_frequency_seeds_are_context_refined_without_cartesian_materialization() -> None:
@@ -317,6 +343,78 @@ def test_dominance_keeps_a_contained_region_with_a_better_metric() -> None:
     assert dominated == 1
 
 
+def test_indexed_dominance_matches_the_global_scan_definition() -> None:
+    generator = random.Random(20260819)
+    regions = []
+    for _ in range(500):
+        left_stream = generator.randrange(10)
+        right_stream = generator.randrange(10, 20)
+        left_start = generator.randrange(100)
+        right_start = generator.randrange(100)
+        left_length = generator.randrange(8, 40)
+        right_length = generator.randrange(8, 40)
+        edit_ratio = generator.randrange(5) / 20
+        regions.append(
+            ReuseRegion(
+                left_stream,
+                right_stream,
+                left_start,
+                left_start + left_length,
+                right_start,
+                right_start + right_length,
+                "甲" * left_length,
+                "乙" * right_length,
+                1,
+                edit_ratio,
+                (),
+            )
+        )
+
+    indexed = _remove_dominated(regions)
+    global_scan = _global_scan_remove_dominated(regions)
+
+    assert indexed == global_scan
+
+
+def _global_scan_remove_dominated(
+    regions: list[ReuseRegion],
+) -> tuple[list[ReuseRegion], int]:
+    ordered = sorted(
+        regions,
+        key=lambda value: (
+            -(len(value.left_text) + len(value.right_text)),
+            value.edit_ratio,
+            value.left_stream,
+            value.left_start,
+            value.right_stream,
+            value.right_start,
+        ),
+    )
+    kept: list[ReuseRegion] = []
+    for region in ordered:
+        if any(
+            existing.left_stream == region.left_stream
+            and existing.right_stream == region.right_stream
+            and existing.left_start <= region.left_start
+            and existing.left_end >= region.left_end
+            and existing.right_start <= region.right_start
+            and existing.right_end >= region.right_end
+            and existing.edit_ratio <= region.edit_ratio
+            for existing in kept
+        ):
+            continue
+        kept.append(region)
+    kept.sort(
+        key=lambda value: (
+            value.left_stream,
+            value.left_start,
+            value.right_stream,
+            value.right_start,
+        )
+    )
+    return kept, len(regions) - len(kept)
+
+
 def _brute_chain_pairs(
     pairs: list[SeedPair], config: LocalReuseConfig
 ) -> list[list[SeedPair]]:
@@ -380,6 +478,57 @@ def _prepare_local_pipeline_case(tmp_path, monkeypatch, run_id: str):
     return documents, output
 
 
+def test_prose_scope_pipeline_keeps_table_context_without_table_matches(
+    tmp_path, monkeypatch
+) -> None:
+    documents, output = _prepare_local_pipeline_case(
+        tmp_path, monkeypatch, "prose-scope-v1"
+    )
+    for index, document in enumerate(documents):
+        document.path.write_text(
+            "共同正文要求供应商提交完整证明材料并承担责任\n\n"
+            "<table><tr><td>共同表格局部内容需要继续查重</td></tr></table>\n\n"
+            f"各自正文结尾{index}",
+            encoding="utf-8",
+        )
+
+    summary = run_compare(
+        documents,
+        output,
+        case_id="synthetic-2",
+        comparison_id="cmp-prose-scope",
+        limits=RunLimits(),
+        algorithm=_config(stream_scope="prose"),
+    )
+
+    assert summary.status == "completed"
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["config"]["algorithm"]["stream_scope"] == "prose"
+    connection = sqlite3.connect(output / "result.sqlite3")
+    try:
+        occurrence_kinds = {
+            row[0]
+            for row in connection.execute(
+                """
+                SELECT DISTINCT sb.block_kind
+                FROM occurrences o
+                JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
+                """
+            )
+        }
+        table_contexts = connection.execute(
+            """
+            SELECT COUNT(*)
+            FROM source_blocks
+            WHERE block_kind IN ('html_table', 'html_table_recovered', 'pipe_table')
+            """
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert occurrence_kinds == {"prose"}
+    assert table_contexts == 2
+
+
 def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -> None:
     documents, output = _prepare_local_pipeline_case(
         tmp_path, monkeypatch, "synthetic-v1"
@@ -399,7 +548,7 @@ def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -
     assert manifest["algorithm"]["id"] == "local-reuse"
     assert manifest["algorithm"]["components"] == {
         "normalizer": "legacy-whitespace-v1",
-        "text_stream": "structured-continuous-v1",
+        "text_stream": "structured-continuous-v2",
         "fingerprint": "robust-winnowing-64-v1",
         "verifier": "banded-local-edit-v1",
         "grouping": "maximal-matching-star-v2",

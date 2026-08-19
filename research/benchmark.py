@@ -53,6 +53,7 @@ def main(
         choices=("structured-simhash", "local-reuse"),
     )
     parser.add_argument("--hamming-threshold", type=int)
+    parser.add_argument("--stream-scope", choices=("all", "prose"))
     parser.add_argument("--kgram-chars", type=int)
     parser.add_argument("--window-hashes", type=int)
     parser.add_argument("--min-match-chars", type=int)
@@ -81,6 +82,7 @@ def main(
     if _SAFE_PREFIX_RE.fullmatch(args.output_prefix) is None:
         parser.error("--output-prefix is invalid")
     local_flags = (
+        "stream_scope",
         "kgram_chars",
         "window_hashes",
         "min_match_chars",

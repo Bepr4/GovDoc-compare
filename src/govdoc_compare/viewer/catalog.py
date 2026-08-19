@@ -26,8 +26,8 @@ _DOCUMENT_ID_RE = re.compile(r"d[0-9]{4}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _ALGORITHM_DIRS = {"structured-simhash", "local-reuse"}
 _ALGORITHM_VERSIONS = {
-    "structured-simhash": STRUCTURED_SIMHASH_VERSION,
-    "local-reuse": LOCAL_REUSE_VERSION,
+    "structured-simhash": frozenset({STRUCTURED_SIMHASH_VERSION}),
+    "local-reuse": frozenset({"local-reuse-v1", LOCAL_REUSE_VERSION}),
 }
 _VERSIONED_RUN_RE = re.compile(
     r"(?P<series>[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
@@ -557,7 +557,7 @@ def _safe_algorithm_id(value: Any) -> str | None:
 def _safe_algorithm_version(value: Any, algorithm_id: Any) -> str | None:
     if not isinstance(algorithm_id, str) or not isinstance(value, str):
         return None
-    return value if _ALGORITHM_VERSIONS.get(algorithm_id) == value else None
+    return value if value in _ALGORITHM_VERSIONS.get(algorithm_id, ()) else None
 
 
 def _run_coordinates(run_id: str, case_id: str | None, started_at: str | None) -> dict[str, Any]:

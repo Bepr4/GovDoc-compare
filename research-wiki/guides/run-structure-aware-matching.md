@@ -1,6 +1,6 @@
 # 运行两套 compare 研究算法
 
-> **已验证：2026-08-17。更新触发点。** CLI、输出目录、算法参数、benchmark 或安全检查命令改变时，
+> **已验证：2026-08-19。更新触发点。** CLI、输出目录、算法参数、benchmark 或安全检查命令改变时，
 > 必须同步重验并更新本文。
 
 本指南只运行本仓库研究代码。输入 Markdown 保持只读，结果写入被 Git 忽略的 `experiments/`；不要提交
@@ -34,13 +34,15 @@ conda run -n GovDoc-SaaS python -m govdoc_compare run \
 
 ## 3. 运行局部复用
 
-局部算法的全部数值参数必须显式提供。下面只是一组可复现实验参数，不是产品默认值：
+局部算法的 stream 范围和全部数值参数必须显式提供。design `0013` 的正文候选使用 `prose`；需要复现
+2026-08-17 及更早的正文加表格基线时改为 `all`。下面只是一组可复现实验参数，不是产品默认值：
 
 ```bash
 conda run -n GovDoc-SaaS python -m govdoc_compare run \
   --algorithm local-reuse \
   --comparison-id study-20260816-local-check \
   --case-id local-check \
+  --stream-scope prose \
   --kgram-chars 16 \
   --window-hashes 8 \
   --min-match-chars 48 \
@@ -80,6 +82,7 @@ conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
   --algorithm structured-simhash \
   --algorithm local-reuse \
   --hamming-threshold 10 \
+  --stream-scope prose \
   --kgram-chars 16 \
   --window-hashes 8 \
   --min-match-chars 48 \
@@ -94,7 +97,8 @@ conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
 
 每个任务使用独立 Python 进程，只打印匿名用例、算法、计数和资源指标。单轮耗时不能表述为均值或稳定性能。
 
-2026-08-16 已用上面同一组参数、`--output-prefix dual-seven` 对七个真实用例的两套算法各尝试一次。结果如下：
+2026-08-16 使用相同数值参数和当时隐含的 `stream_scope=all`、`--output-prefix dual-seven`，对七个真实用例的
+两套算法各尝试一次。结果如下：
 
 | 用例 | `structured-simhash` | `local-reuse` |
 |---|---|---|
@@ -147,6 +151,7 @@ tmux new-session -d -s govdoc-local-unbounded \
     --runs 1 \
     --output-prefix local-unbounded \
     --algorithm local-reuse \
+    --stream-scope all \
     --no-timeout \
     --no-result-byte-limit \
     --max-blocks 120000 \
@@ -179,6 +184,32 @@ tmux new-session -d -s govdoc-local-unbounded \
 
 三个完成数据库的 `PRAGMA freelist_count` 均为 0，`PRAGMA integrity_check` 均为 `ok`。这证明失败属于结果
 文件生命周期缺陷，不需要放宽已批准的 7 倍动态预算；首次失败记录仍保留，不把修复后的重跑冒充原运行成功。
+
+### 4.3 正文范围实验
+
+2026-08-19 按第 4 节命令的 local-reuse 参数，只选择 `001-2`、`002-21`、`006-3`，使用
+`--stream-scope prose --max-blocks 120000` 串行各运行一次。300 秒墙钟和默认结果字节预算均未关闭：
+
+| 用例 | 结果 | stream building | alignment candidate | 说明 |
+|---|---|---:|---:|---|
+| `001-2` | 300 秒超时 | 0.52 秒 | 140,660 | 正文 alignment 仍未完成 |
+| `002-21` | 300 秒超时 | 4.41 秒 | 51,401 | 表格映射热点消失，正文 alignment 仍未完成 |
+| `006-3` | 11.65 秒完成 | 0.35 秒 | 545 | 88 个正文组，表格只保留为上下文 |
+
+失败目录只含安全 `failure.json`，不得用关闭预算的补跑覆盖这次结论。完整工作量、`all` 兼容检查和 006
+正文结果差异见 `../reference/local-reuse-prose-scope-2026-08-19.md`。
+
+项目负责人随后明确要求只取消墙钟限制再跑一次。复现时沿用同一条 benchmark 命令，增加
+`--no-timeout` 并更换未使用的 `--output-prefix`；不要同时增加 `--no-result-byte-limit`。补跑结果为：
+
+| 用例 | 结果 | 总耗时 | 组 | 结果体积 |
+|---|---|---:|---:|---:|
+| `001-2` | 完成 | 548.75 秒 | 294 | 23,818,240 B |
+| `002-21` | 结果预算失败 | 961.36 秒 | 4,882 | 122,929,152 / 104,857,600 B |
+| `006-3` | 完成 | 10.92 秒 | 88 | 4,726,784 B |
+
+`002-21` 已完成匹配、分组和验证，随后因默认结果预算失败，所以失败目录仍只有 `failure.json`。除非另有批准，
+不要因为已经取消墙钟就顺手关闭结果字节预算。
 
 ## 5. 失败判断
 

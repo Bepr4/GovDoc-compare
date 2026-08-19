@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from typing import Literal
 
 from govdoc_compare.models import MatchUnit, SourceSpan, StructuredParseResult
 from govdoc_compare.text import clean_markdown_line, normalize_text
@@ -58,9 +59,13 @@ def build_local_streams(
     parsed: StructuredParseResult,
     source_block_ids: dict[int, str],
     *,
+    stream_scope: Literal["all", "prose"],
     check_deadline: Callable[[], None] | None = None,
 ) -> tuple[LocalStream, ...]:
-    """Join only consecutive prose units; keep every table row as a hard stream."""
+    """Join consecutive prose while preserving tables as optional hard streams."""
+
+    if stream_scope not in {"all", "prose"}:
+        raise ValueError("stream_scope must be all or prose")
 
     streams: list[LocalStream] = []
     prose_units: list[MatchUnit] = []
@@ -105,6 +110,8 @@ def build_local_streams(
             continue
         flush_prose()
         last_source_index = None
+        if stream_scope == "prose":
+            continue
         unit_map = _map_unit(
             unit,
             source,

@@ -41,6 +41,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--output", required=True, type=Path)
     run_parser.add_argument("--hamming-threshold", type=int)
+    run_parser.add_argument("--stream-scope", choices=("all", "prose"))
     run_parser.add_argument("--kgram-chars", type=int)
     run_parser.add_argument("--window-hashes", type=int)
     run_parser.add_argument("--min-match-chars", type=int)
@@ -124,6 +125,7 @@ def _parse_input(value: str) -> InputDocument:
 
 def _algorithm_config(args: argparse.Namespace, parser: argparse.ArgumentParser):
     local_names = (
+        "stream_scope",
         "kgram_chars",
         "window_hashes",
         "min_match_chars",

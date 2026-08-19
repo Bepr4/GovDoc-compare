@@ -443,6 +443,7 @@ def _run_local_reuse(
                 document.source,
                 document.parsed,
                 document.source_block_ids,
+                stream_scope=config.stream_scope,
                 check_deadline=telemetry.check_deadline,
             )
             streams.extend(document_streams)
