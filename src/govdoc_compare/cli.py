@@ -51,7 +51,15 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--max-seed-pair-product-per-key", type=int)
     run_parser.add_argument("--max-seed-pairs", type=int)
     run_parser.add_argument("--max-alignment-candidates", type=int)
-    run_parser.add_argument("--timeout-seconds", type=float, default=300.0)
+    timeout_group = run_parser.add_mutually_exclusive_group()
+    timeout_group.add_argument(
+        "--timeout-seconds",
+        type=float,
+        default=RunLimits().timeout_seconds,
+    )
+    timeout_group.add_argument("--no-timeout", action="store_true")
+    run_parser.add_argument("--no-result-byte-limit", action="store_true")
+    run_parser.add_argument("--max-blocks", type=int, default=RunLimits().max_blocks)
     return parser
 
 
@@ -69,7 +77,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.output,
             case_id=args.case_id,
             comparison_id=args.comparison_id,
-            limits=RunLimits(timeout_seconds=args.timeout_seconds),
+            limits=RunLimits(
+                max_blocks=args.max_blocks,
+                max_result_bytes=(
+                    None if args.no_result_byte_limit else RunLimits().max_result_bytes
+                ),
+                timeout_seconds=None if args.no_timeout else args.timeout_seconds,
+            ),
             algorithm=algorithm,
         )
     except InvalidInputError as exc:

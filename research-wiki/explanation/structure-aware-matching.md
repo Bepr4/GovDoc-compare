@@ -109,6 +109,11 @@ chaining 同时记录扫描的左右 offset 和实际 endpoint candidate。数�
 `../reference/local-reuse-performance-diagnostics-2026-08-16.md`。同日的第二轮等价存储优化将对齐器单核吞吐提高约
 7 倍，但 `001/003/007` 的总 DP 工作量仍然超过 300 秒包络，不能因工程常数下降而省略工作量边界。
 
+2026-08-17 的无墙钟与结果字节上限实验证明，完整工作量除 alignment 外还可以在支配消除中形成热点。
+`_remove_dominated` 对每个接受区间线性查看已保留区间；当接受区间达到数万且大多不被支配时，会接近二次
+工作量。`001-2`、`002-21` 的 `region_filtering` 分别使用 214.38 和 292.73 秒，完整结果见
+`../reference/local-reuse-unbounded-full-run-2026-08-17.md`。
+
 ## 5. schema v4 和分组不变量
 
 v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 unit 和变长局部区间。
@@ -123,8 +128,10 @@ v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 
 - 每条证据存在跨文档 occurrence，且按 `lower/higher` 方向通过阈值；
 - source block、跨块 spans、字符串摘要和 SQLite 外键一致。
 
-删除未成组 item 后，writer 先截断 WAL、切回 DELETE journal，再执行 `VACUUM` 压实主库。结果字节预算检查
-只读取压实后的最终 `result.sqlite3` 物理大小，不能把 SQLite freelist 中已删除记录占用的空闲页算成规范结果。
+删除未成组 item 后，writer 先截断 WAL、切回 DELETE journal，再执行 `VACUUM` 压实主库。有限结果字节预算只读取
+压实后的最终 `result.sqlite3` 物理大小，不能把 SQLite freelist 中已删除记录占用的空闲页算成规范结果。
+design `0012` 允许研究命令显式把 `timeout_seconds` 和 `max_result_bytes` 设为 `null`；此时仍然压实、校验并记录
+实际结果字节，只跳过对应预算失败。该能力不改变默认的 300 秒和动态/100 MiB 结果包络。
 
 历史 v1-v3 数据不迁移。查看器保留显式 legacy reader，并为 v4 使用独立查询分支；未知 v5 仍拒绝。
 

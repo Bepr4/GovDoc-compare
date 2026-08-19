@@ -25,6 +25,8 @@
   `structured-simhash`，新增不依赖段落边界的 `local-reuse`，两种算法显式选择并分别写入算法父目录；
 - `research-wiki/design/0011-local-reuse-performance-diagnostics.md` 已批准并落实：matching 记录六个匿名
   子阶段、DP 格子和 chaining 工作量，失败 schema v3 保留安全进度，benchmark 在单例失败后继续；
+- `research-wiki/design/0012-unbounded-local-reuse-full-run.md` 已批准并落实：默认预算不变，
+  经显式参数可关闭墙钟和结果字节预算，并为指定实验提高有限 block 包络；
 - 新运行统一使用 manifest v2 和算法无关 schema v4；局部复用已经实现连续 prose stream、Winnowing、
   高频 context/common seed、位置链、有界局部编辑对齐、跨块 source spans 和规范 alignment ops；
 - 已实现结构感知 Markdown 分块与位置映射、两条算法路线、代表中心分组、SQLite 单一事实源、有界分页、
@@ -46,13 +48,19 @@
   和 22.94 秒，与优化前的 12 张规范表逐表一致；`005-3` 已在 177.15 秒内完成 matching，但转而
   超出结果字节预算。`001-2`、`003-10`、`007-4` 仍超过 300 秒，说明大候选工作量不能只靠降低
   Python 单格常数解决。详细匿名证据见
-  `research-wiki/reference/local-reuse-performance-diagnostics-2026-08-16.md`。
+  `research-wiki/reference/local-reuse-performance-diagnostics-2026-08-16.md`。2026-08-17 再按相同算法参数显式关闭
+  墙钟和结果字节预算，并使用 120,000 block 包络，七个 `local-reuse` 用例首次全部完整成功。
+  串行累计约 63 分 27 秒；`001-2`、`002-21`、`003-10` 分别使用 14.62、28.31 和 11.12 分钟。
+  `002-21` 结果为 174,219,264 B，峰值 RSS 1,725,935,616 B。完整运行还暴露了支配消除热点：
+  `001-2`、`002-21` 的 region filtering 分别使用 214.38 和 292.73 秒。完整证据见
+  `research-wiki/reference/local-reuse-unbounded-full-run-2026-08-17.md`。
 
 两套算法共存的**代码和合成工程验收已完成**。历史真实结果已证明短内容、已识别页码和表格标签不再进入匹配，
 旧版 1,839 个失败表格块已恢复 19,506 个匹配单元，仅 3 处无法确定行归属的内容被排除。但文本关系质量和
 律师复核价值没有标注；首轮七用例实验暴露的结果空闲页预算问题已经修复，局部复用仍存在运行时间和研究
-包络问题。等价存储优化解决了已完成用例的主要工程常数，但没有解决超大对齐工作量、`003-10`
-的来源映射成本或 `005-3` 的结果体积。这些运行也没有证明文本关系质量，不能据此宣称算法满足客户效果、
+包络问题。等价存储优化解决了已完成用例的主要工程常数，但完整七例证明超大对齐工作量、`003-10`
+的来源映射、大量 accepted regions 的支配消除和三个用例的结果体积仍超出默认包络。无上限实验只是研究证据，
+不构成放宽默认预算的决定。这些运行也没有证明文本关系质量，不能据此宣称算法满足客户效果、
 优于 SimHash 或已经成为 SaaS 产品决策。
 
 ## 关联位置

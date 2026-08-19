@@ -32,8 +32,8 @@ class RunLimits:
     max_blocks: int = 100_000
     max_source_block_codepoints: int = 300_000
     max_edge_spool_bytes: int = 1024**3
-    max_result_bytes: int = 100 * 1024**2
-    timeout_seconds: float = 300.0
+    max_result_bytes: int | None = 100 * 1024**2
+    timeout_seconds: float | None = 300.0
 
     def validate(self) -> None:
         if self.max_documents < 2:
@@ -44,12 +44,13 @@ class RunLimits:
             "max_blocks": self.max_blocks,
             "max_source_block_codepoints": self.max_source_block_codepoints,
             "max_edge_spool_bytes": self.max_edge_spool_bytes,
-            "max_result_bytes": self.max_result_bytes,
         }
+        if self.max_result_bytes is not None:
+            positive_limits["max_result_bytes"] = self.max_result_bytes
         for name, value in positive_limits.items():
             if value <= 0:
                 raise ValueError(f"{name} must be positive")
-        if self.timeout_seconds <= 0:
+        if self.timeout_seconds is not None and self.timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
 
     def as_manifest(self) -> dict[str, Any]:

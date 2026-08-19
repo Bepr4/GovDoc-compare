@@ -114,3 +114,69 @@ def test_benchmark_continues_after_failure_and_keeps_only_safe_diagnostics(
     ]
     assert summary["runs"][0]["counts"] == {"alignment_cells": 123}
     assert summary["runs"][1]["component_seconds"] == {"alignment": 0.25}
+    assert calls[0][calls[0].index("--timeout-seconds") + 1] == "300.0"
+    assert calls[0][calls[0].index("--max-blocks") + 1] == "100000"
+    assert "--no-timeout" not in calls[0]
+    assert "--no-result-byte-limit" not in calls[0]
+
+
+def test_benchmark_forwards_explicit_unbounded_run_limits(
+    tmp_path, monkeypatch
+) -> None:
+    uploads = tmp_path / "data" / "001-2" / "uploads"
+    uploads.mkdir(parents=True)
+    (uploads / "first.md").write_text("first", encoding="utf-8")
+    (uploads / "second.md").write_text("second", encoding="utf-8")
+    calls: list[list[str]] = []
+
+    def fake_run(command, **_kwargs):
+        calls.append(command)
+        output = Path(command[command.index("--output") + 1])
+        output.mkdir(parents=True)
+        (output / "manifest.json").write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "elapsed_seconds": 1.0,
+                    "peak_rss_bytes": 2048,
+                    "counts": {"documents": 2},
+                    "sizes": {"input_bytes": 10, "result_bytes": 20},
+                    "stage_seconds": {"matching": 0.5},
+                    "component_seconds": {"alignment": 0.25},
+                    "algorithm": {"implementation_sha256": "a" * 64},
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(benchmark.subprocess, "run", fake_run)
+
+    result = benchmark.main(
+        [
+            "--data-root",
+            str(tmp_path / "data"),
+            "--case",
+            "001-2",
+            "--runs",
+            "1",
+            "--output-prefix",
+            "unbounded",
+            "--algorithm",
+            "structured-simhash",
+            "--no-timeout",
+            "--no-result-byte-limit",
+            "--max-blocks",
+            "120000",
+        ],
+        repository_root=tmp_path,
+        timestamp="20260817T010000Z",
+    )
+
+    assert result == 0
+    assert len(calls) == 1
+    command = calls[0]
+    assert "--no-timeout" in command
+    assert "--no-result-byte-limit" in command
+    assert command[command.index("--max-blocks") + 1] == "120000"
+    assert "--timeout-seconds" not in command

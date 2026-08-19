@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
-from govdoc_compare.config import LocalReuseConfig
+from govdoc_compare.config import LocalReuseConfig, RunLimits
 from govdoc_compare.cli import main
 from govdoc_compare.errors import (
     BudgetExceededError,
@@ -197,3 +198,37 @@ def test_cli_passes_the_complete_local_configuration(tmp_path, monkeypatch) -> N
 
     assert main(arguments) == 0
     assert captured["algorithm"] == LocalReuseConfig(**values)
+
+
+def test_cli_passes_explicit_unbounded_run_limits(tmp_path, monkeypatch) -> None:
+    arguments = _arguments(tmp_path)
+    arguments.extend(
+        ["--no-timeout", "--no-result-byte-limit", "--max-blocks", "120000"]
+    )
+    captured: dict[str, object] = {}
+
+    def complete(*args, **kwargs):
+        captured.update(kwargs)
+        return RunSummary(
+            "synthetic-2",
+            Path(arguments[arguments.index("--output") + 1]),
+            "completed",
+            {"documents": 2},
+        )
+
+    monkeypatch.setattr("govdoc_compare.cli.run_compare", complete)
+
+    assert main(arguments) == 0
+    assert captured["limits"] == RunLimits(
+        max_blocks=120_000,
+        max_result_bytes=None,
+        timeout_seconds=None,
+    )
+
+
+def test_cli_rejects_timeout_value_with_no_timeout(tmp_path) -> None:
+    arguments = _arguments(tmp_path)
+    arguments.extend(["--timeout-seconds", "10", "--no-timeout"])
+
+    with pytest.raises(SystemExit, match="2"):
+        main(arguments)

@@ -13,7 +13,7 @@ import sys
 from collections.abc import Sequence
 from typing import Any
 
-from govdoc_compare import InputDocument, StructuredSimHashConfig
+from govdoc_compare import InputDocument, RunLimits, StructuredSimHashConfig
 from govdoc_compare.telemetry import (
     PIPELINE_COMPONENTS,
     PIPELINE_STAGES,
@@ -63,13 +63,21 @@ def main(
     parser.add_argument("--max-seed-pair-product-per-key", type=int)
     parser.add_argument("--max-seed-pairs", type=int)
     parser.add_argument("--max-alignment-candidates", type=int)
-    parser.add_argument("--timeout-seconds", type=float, default=300.0)
+    timeout_group = parser.add_mutually_exclusive_group()
+    timeout_group.add_argument(
+        "--timeout-seconds", type=float, default=RunLimits().timeout_seconds
+    )
+    timeout_group.add_argument("--no-timeout", action="store_true")
+    parser.add_argument("--no-result-byte-limit", action="store_true")
+    parser.add_argument("--max-blocks", type=int, default=RunLimits().max_blocks)
     args = parser.parse_args(argv)
 
     if args.data_root is None:
         parser.error("--data-root or GOVDOC_COMPARE_DATA_ROOT is required")
     if args.runs <= 0:
         parser.error("--runs must be positive")
+    if args.max_blocks <= 0:
+        parser.error("--max-blocks must be positive")
     if _SAFE_PREFIX_RE.fullmatch(args.output_prefix) is None:
         parser.error("--output-prefix is invalid")
     local_flags = (
@@ -140,9 +148,15 @@ def main(
                     case_id,
                     "--output",
                     str(output_dir),
-                    "--timeout-seconds",
-                    str(args.timeout_seconds),
+                    "--max-blocks",
+                    str(args.max_blocks),
                 ]
+                if args.no_timeout:
+                    command.append("--no-timeout")
+                else:
+                    command.extend(["--timeout-seconds", str(args.timeout_seconds)])
+                if args.no_result_byte_limit:
+                    command.append("--no-result-byte-limit")
                 if algorithm == "structured-simhash":
                     command.extend(
                         [

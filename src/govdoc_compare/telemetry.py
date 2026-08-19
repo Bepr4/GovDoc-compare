@@ -172,7 +172,11 @@ class Telemetry:
             self._component_started = None
 
     def check_deadline(self) -> None:
-        if time.monotonic() - self.start_monotonic > self.run_limits.timeout_seconds:
+        timeout_seconds = self.run_limits.timeout_seconds
+        if (
+            timeout_seconds is not None
+            and time.monotonic() - self.start_monotonic > timeout_seconds
+        ):
             raise BudgetExceededError("wall-clock deadline exceeded")
 
     def elapsed(self) -> float:

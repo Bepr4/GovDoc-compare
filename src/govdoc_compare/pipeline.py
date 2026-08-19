@@ -223,9 +223,10 @@ def run_compare(
             ingest.total_input_bytes, limits.max_result_bytes
         )
         telemetry.set_size("result_bytes", result_bytes)
-        telemetry.set_size("result_budget_bytes", result_budget)
-        if result_bytes > result_budget:
-            raise BudgetExceededError("result byte budget exceeded")
+        if result_budget is not None:
+            telemetry.set_size("result_budget_bytes", result_budget)
+            if result_bytes > result_budget:
+                raise BudgetExceededError("result byte budget exceeded")
         page_bytes, default_bytes = _measure_views(result_path)
         telemetry.set_size("max_page_view_bytes", page_bytes)
         telemetry.set_size("default_view_bytes", default_bytes)
@@ -764,7 +765,9 @@ def _prepare_paths(output_dir: Path, algorithm_id: str) -> _PreparedPaths:
     return _PreparedPaths(repository_root, results_root, temporary_root, absolute_output)
 
 
-def _result_byte_budget(input_bytes: int, absolute_limit: int) -> int:
+def _result_byte_budget(input_bytes: int, absolute_limit: int | None) -> int | None:
+    if absolute_limit is None:
+        return None
     return min(absolute_limit, max(5 * 1024**2, 7 * input_bytes))
 
 

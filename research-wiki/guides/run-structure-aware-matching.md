@@ -1,6 +1,6 @@
 # 运行两套 compare 研究算法
 
-> **已验证：2026-08-16。更新触发点。** CLI、输出目录、算法参数、benchmark 或安全检查命令改变时，
+> **已验证：2026-08-17。更新触发点。** CLI、输出目录、算法参数、benchmark 或安全检查命令改变时，
 > 必须同步重验并更新本文。
 
 本指南只运行本仓库研究代码。输入 Markdown 保持只读，结果写入被 Git 忽略的 `experiments/`；不要提交
@@ -131,6 +131,42 @@ local-reuse 成功 manifest 和失败 schema v3 都会保存匿名 `component_se
 matching，但结果字节预算超限；`001-2`、`003-10` 和 `007-4` 仍超时。这些是单次实验事实，不是
 性能保证；完整子阶段和工作量见上述 reference。
 
+### 4.2 显式运行无墙钟和结果字节上限实验
+
+`--no-timeout` 和 `--no-result-byte-limit` 只用于经 design 批准的长时研究。它们不关闭内存、seed、
+candidate、edge spool、页面体积或物理磁盘边界。`--max-blocks` 默认仍为 100,000；下面的 120,000
+是 design `0012` 为覆盖 `002-21` 已观测 108,209 blocks 选择的有限包络。
+
+2026-08-17 实际验证的七例串行命令为：
+
+```bash
+tmux new-session -d -s govdoc-local-unbounded \
+  "cd /home/lihaoze/work/GovDoc-compare && \
+  conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
+    --data-root /home/lihaoze/gov_test_data/compare \
+    --runs 1 \
+    --output-prefix local-unbounded \
+    --algorithm local-reuse \
+    --no-timeout \
+    --no-result-byte-limit \
+    --max-blocks 120000 \
+    --kgram-chars 16 \
+    --window-hashes 8 \
+    --min-match-chars 48 \
+    --max-seed-gap-chars 256 \
+    --max-diagonal-drift-chars 64 \
+    --alignment-band-chars 96 \
+    --max-edit-ratio 0.20 \
+    --max-seed-pair-product-per-key 100000 \
+    --max-seed-pairs 5000000 \
+    --max-alignment-candidates 250000 \
+    > experiments/tmp/local-unbounded-20260817.log 2>&1"
+```
+
+运行前确认同名 tmux 会话和日志不存在，并检查物理磁盘余量。本次七例都成功，串行累计
+约 63 分 27 秒；完整指标、预算反事实和完整性检查见
+`../reference/local-reuse-unbounded-full-run-2026-08-17.md`。
+
 首轮三个 `structured-simhash` 结果预算失败的根因是：v4 在删除未成组 item 后没有压实 SQLite，物理文件仍
 包含 freelist 空闲页，而预算按整个文件大小计算。发布流程增加 `VACUUM` 后，使用相同算法参数、300 秒时间
 预算和 7 倍结果预算，以 `--output-prefix compact-retry` 各重跑一次：
@@ -154,7 +190,9 @@ matching，但结果字节预算超限；`001-2`、`003-10` 和 `007-4` 仍超�
 | `4` | 时间、seed/candidate、边、临时空间或结果预算超限 |
 | `5` | 算法、存储或内部一致性错误 |
 
-结果预算同时应用 5 MiB 下限、输入字节数 7 倍动态值和 100 MiB 绝对上限。受控失败目录只应包含
+默认结果预算同时应用 5 MiB 下限、输入字节数 7 倍动态值和 100 MiB 绝对上限。只有经 design 批准的
+研究命令才使用 `--no-result-byte-limit`；成功 manifest 仍记录实际 `result_bytes`，且配置中
+`max_result_bytes` 为 `null`。受控失败目录只应包含
 `failure.json`；schema v3 中的 counts、sizes 和 component seconds 都是白名单匿名数值。若进程被系统强制
 终止，确认进程已经退出后再检查对应算法目录内的点前缀 staging 和 `experiments/tmp/compare-*`，不要误删
 已完成结果。

@@ -409,7 +409,26 @@ def test_pipeline_enforces_result_byte_budget_and_cleans_result(
     assert sorted(path.name for path in output.iterdir()) == ["failure.json"]
 
 
+def test_pipeline_can_explicitly_disable_time_and_result_byte_budgets(
+    tmp_path, monkeypatch
+) -> None:
+    workspace = _prepare_workspace(tmp_path, monkeypatch)
+    documents = _write_inputs(workspace, "alpha", "beta")
+    output = _output(workspace, "unbounded-result")
+    limits = RunLimits(timeout_seconds=None, max_result_bytes=None)
+
+    summary = run_compare(documents, output, limits, case_id="unbounded-result")
+
+    assert summary.status == "completed"
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["config"]["limits"]["timeout_seconds"] is None
+    assert manifest["config"]["limits"]["max_result_bytes"] is None
+    assert "result_bytes" in manifest["sizes"]
+    assert "result_budget_bytes" not in manifest["sizes"]
+
+
 def test_result_byte_budget_uses_minimum_seven_times_and_absolute_limit() -> None:
+    assert _result_byte_budget(1, None) is None
     assert _result_byte_budget(1, 100 * 1024**2) == 5 * 1024**2
     assert _result_byte_budget(2 * 1024**2, 100 * 1024**2) == 14 * 1024**2
     assert _result_byte_budget(20 * 1024**2, 100 * 1024**2) == 100 * 1024**2
