@@ -112,14 +112,14 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
         threshold=10,
     )
     storage.validate()
-    storage.checkpoint_and_close()
+    storage.compact_and_close()
 
     connection = sqlite3.connect(database)
     try:
-        assert connection.execute("PRAGMA user_version").fetchone() == (3,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
         assert connection.execute(
-            "SELECT MIN(length(simhash64)), MAX(length(simhash64)) FROM fingerprints"
-        ).fetchone() == (8, 8)
+            "SELECT COUNT(*) FROM match_items"
+        ).fetchone() == (3,)
         assert connection.execute(
             "SELECT MIN(length(sha256)), MAX(length(sha256)) FROM strings"
         ).fetchone() == (32, 32)
@@ -131,6 +131,7 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
         "documents": 2,
         "strings": 6,
         "source_blocks": 4,
+        "match_items": 3,
         "occurrences": 4,
         "exact_groups": 1,
         "similar_groups": 1,
@@ -145,13 +146,47 @@ def test_storage_constraints_validation_and_paging(tmp_path) -> None:
     exact_detail = reader.fetch_group_detail("exact", "exact-000001")
     assert exact_detail["text"] == "exact text"
     assert exact_detail["occurrences"][0]["block_kind"] == "prose"
-    assert exact_detail["occurrences"][0]["source_spans"] == [{"start": 0, "end": 1}]
+    assert exact_detail["occurrences"][0]["source_spans"] == [
+        {"source_block_id": "source-d0001-0", "start": 0, "end": 1}
+    ]
     detail = reader.fetch_group_detail("similar", "similar-000001")
     assert detail["representative_text"] == "left similar"
     assert len(detail["evidence_edges"]) == 1
     assert len(detail["occurrences"]) == 2
-    assert detail["occurrences"][0]["source_spans"] == [{"start": 2, "end": 14}]
+    assert detail["occurrences"][0]["source_spans"] == [
+        {"source_block_id": "source-d0001-1", "start": 2, "end": 14}
+    ]
     reader.close()
+
+
+def test_storage_compact_and_close_reclaims_deleted_pages(tmp_path) -> None:
+    database = tmp_path / "compact.sqlite3"
+    storage = ResultStorage(database)
+    storage.connection.execute("CREATE TABLE compaction_probe(payload BLOB)")
+    storage.connection.executemany(
+        "INSERT INTO compaction_probe VALUES (?)",
+        ((b"x" * 4096,) for _ in range(512)),
+    )
+    storage.connection.commit()
+    storage.connection.execute("DROP TABLE compaction_probe")
+    storage.connection.commit()
+    storage.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
+    size_before = database.stat().st_size
+    free_pages_before = int(
+        storage.connection.execute("PRAGMA freelist_count").fetchone()[0]
+    )
+    assert free_pages_before > 0
+
+    storage.compact_and_close()
+
+    assert database.stat().st_size < size_before
+    connection = sqlite3.connect(database)
+    try:
+        assert connection.execute("PRAGMA freelist_count").fetchone() == (0,)
+        assert connection.execute("PRAGMA user_version").fetchone() == (4,)
+    finally:
+        connection.close()
 
 
 def test_storage_validation_rejects_exact_occurrence_with_wrong_canonical(

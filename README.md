@@ -21,17 +21,59 @@
   提取、页码排除、原始 Markdown 定位和 schema v2；`0008` 将动态结果预算调整为输入字节数的 7 倍；
 - `research-wiki/design/0009-partial-html-table-recovery.md` 已批准并落实 HTML 表格局部恢复：空行不再连坐
   整表，边界可确定的坏行修复后参与匹配，schema 更新为 v3；
-- 已实现结构感知 Markdown 分块与位置映射、exact、兼容 SimHash、精确召回 MIH、代表中心分组、SQLite
-  单一事实源、有界分页、预算熔断、CLI 和 benchmark；
-- 已实现本地只读结果查看器，可按日期、测试序号和版本选择运行，浏览 exact/similar 组、代表证据和文档上下文；
+- `research-wiki/design/0010-local-reuse-and-multi-algorithm-results.md` 已批准并落实：保留
+  `structured-simhash`，新增不依赖段落边界的 `local-reuse`，两种算法显式选择并分别写入算法父目录；
+- `research-wiki/design/0011-local-reuse-performance-diagnostics.md` 已批准并落实：matching 记录六个匿名
+  子阶段、DP 格子和 chaining 工作量，失败 schema v3 保留安全进度，benchmark 在单例失败后继续；
+- `research-wiki/design/0012-unbounded-local-reuse-full-run.md` 已批准并落实：默认预算不变，
+  经显式参数可关闭墙钟和结果字节预算，并为指定实验提高有限 block 包络；
+- `research-wiki/design/0013-prose-local-reuse-scope.md` 已批准并落实配置契约：表格整行继续由
+  `structured-simhash` 查重，`local-reuse` 显式选择历史 `all` 范围或只处理连续正文的 `prose` 范围；
+- 新运行统一使用 manifest v2 和算法无关 schema v4；局部复用已经实现连续 prose stream、Winnowing、
+  高频 context/common seed、位置链、有界局部编辑对齐、跨块 source spans 和规范 alignment ops；
+- 已实现结构感知 Markdown 分块与位置映射、两条算法路线、代表中心分组、SQLite 单一事实源、有界分页、
+  预算熔断、CLI 和可生成同 comparison ID sibling 的 benchmark；
+- 已实现本地只读结果查看器，可按日期、测试序号、算法和版本选择运行，浏览 exact/similar 组、metric、
+  alignment diff 和跨块文档上下文；只有 comparison/case/文档摘要集合一致的运行才允许一键切换；
   可选真实测试集根目录后，以摘要精确匹配并显示输入 Markdown 文件名；前端不接触文件系统，查看器不写回结果，
   也不承担人工标注或产品前端职责；
-- 84 个常规测试和 7 个前端组件测试通过；HTML 表格恢复候选在七个真实用例上各运行 1 次，全部满足当前
-  工程预算，详见 `research-wiki/reference/partial-html-table-recovery-benchmark-2026-08-14.md`。
+- Python 合成/契约测试、前端组件测试和生产构建通过；2026-08-16 使用指南中的固定参数完成七个真实用例、
+  两套算法各一次的首轮工程实验：`structured-simhash` 首轮成功 4/7，另 3 次因 v4 删除后遗留的 SQLite
+  空闲页被计入结果字节预算而失败；发布前压实数据库后，三个失败用例按相同参数和预算重跑均成功；
+  `local-reuse` 成功 2/7，4 次因 300 秒墙钟预算超限失败，`002-21` 因 block 数超过当前研究包络失败。
+  只有 `004-2` 的两套算法同时成功并形成可切换 sibling；该轮 `local-reuse` 用时 135.03 秒，11,828 个
+  seed pair 形成 1,393 个 alignment candidate 并接受 201 个区间。随后对六个进入 matching 的用例按原参数
+  诊断：banded alignment 在 `001/004/005/007` 占 matching 的 93.9%–97.7%，`006` 占 81.9%；`003` 的
+  stream building 与 alignment 分别为 141.82 和 144.11 秒。对齐器稳定只能处理约 65–70 万 DP 格子/秒，
+  已确认是首要性能热点。第二轮保持匹配语义，用连续分数行和单字节回溯替代逐格 dict
+  与字符串状态；定向微基准和真实运行都显示对齐吞吐约提高 7 倍。`004-2`、`006-3` 降到 22.99
+  和 22.94 秒，与优化前的 12 张规范表逐表一致；`005-3` 已在 177.15 秒内完成 matching，但转而
+  超出结果字节预算。`001-2`、`003-10`、`007-4` 仍超过 300 秒，说明大候选工作量不能只靠降低
+  Python 单格常数解决。详细匿名证据见
+  `research-wiki/reference/local-reuse-performance-diagnostics-2026-08-16.md`。2026-08-17 再按相同算法参数显式关闭
+  墙钟和结果字节预算，并使用 120,000 block 包络，七个 `local-reuse` 用例首次全部完整成功。
+  串行累计约 63 分 27 秒；`001-2`、`002-21`、`003-10` 分别使用 14.62、28.31 和 11.12 分钟。
+  `002-21` 结果为 174,219,264 B，峰值 RSS 1,725,935,616 B。完整运行还暴露了支配消除热点：
+  `001-2`、`002-21` 的 region filtering 分别使用 214.38 和 292.73 秒。完整证据见
+  `research-wiki/reference/local-reuse-unbounded-full-run-2026-08-17.md`。随后在不改变支配判定、排序或结果的
+  前提下，支配消除改为只扫描同一 stream pair；5,000 个互不相关 pair 的单次合成微基准从 0.639 秒降至
+  0.004 秒。2026-08-19 按 design `0013` 将 `local-reuse` 限定为连续正文后，`002-21` 的 stream building
+  从 162.53 秒降到 4.41 秒，alignment candidate 从 175,893 降到 51,401；但 `001-2`、`002-21` 的正文
+  alignment 仍超过默认 300 秒。`006-3` 在 11.65 秒完成，所有 occurrence 都来自正文，表格 source block
+  仍作为上下文保留。随后按项目负责人要求只取消墙钟限制补跑：`001-2` 在 548.75 秒完成，得到 294 个正文组；
+  `002-21` 在 961.36 秒完成匹配、分组和验证，得到 4,882 个正文组，但 122,929,152 B 的结果超过默认
+  100 MiB 预算，因而没有发布数据库；完整匿名证据见
+  `research-wiki/reference/local-reuse-prose-scope-2026-08-19.md`。
 
-结构感知候选的**规则和工程验收已完成**。真实结果已证明短内容、已识别页码和表格标签不再进入匹配，
+两套算法共存的**代码和合成工程验收已完成**。历史真实结果已证明短内容、已识别页码和表格标签不再进入匹配，
 旧版 1,839 个失败表格块已恢复 19,506 个匹配单元，仅 3 处无法确定行归属的内容被排除。但文本关系质量和
-律师复核价值没有标注，不能据此宣称算法满足客户效果或已经成为 SaaS 产品决策。
+律师复核价值没有标注；首轮七用例实验暴露的结果空闲页预算问题已经修复，局部复用仍存在运行时间和研究
+包络问题。等价存储优化解决了已完成用例的主要工程常数，但完整七例证明超大对齐工作量、`003-10`
+的来源映射、大量 accepted regions 的支配消除和三个用例的结果体积仍超出默认包络。无上限实验只是研究证据，
+不构成放宽默认预算的决定。这些运行也没有证明文本关系质量，不能据此宣称算法满足客户效果、
+优于 SimHash 或已经成为 SaaS 产品决策。正文限定已经消除表格局部结果和相应来源映射，但还没有解决
+`001/002` 的正文候选对齐爆炸，`002` 还超过默认结果体积预算；下一步需先补匿名候选分桶证据，再单独
+评审缓存、剪枝或结果表达优化。
 
 ## 关联位置
 
@@ -91,7 +133,7 @@ conda run -n GovDoc-SaaS python -m pytest -q
 cd viewer-ui && npm ci && npm run test && npm run build
 ```
 
-实际运行、结果检查和真实 benchmark 步骤见
+两套算法的实际运行、结果检查和 sibling benchmark 步骤见
 `research-wiki/guides/run-structure-aware-matching.md`；浏览结果见
 `research-wiki/guides/use-local-result-viewer.md`。
 

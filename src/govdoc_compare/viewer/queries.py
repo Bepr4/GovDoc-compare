@@ -7,7 +7,12 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
-from govdoc_compare.storage import SUPPORTED_SCHEMA_VERSIONS, VIEW_PREVIEW_CHARS
+from govdoc_compare.storage import (
+    SUPPORTED_SCHEMA_VERSIONS,
+    VIEW_PREVIEW_CHARS,
+    ResultReader,
+    metric_label,
+)
 
 
 class ViewerQueryError(ValueError):
@@ -24,8 +29,9 @@ class ViewerQueries:
     def __init__(self, database_path: Path) -> None:
         if database_path.is_symlink() or not database_path.is_file():
             raise ViewerQueryError("result database does not exist")
+        self.database_path = database_path.resolve(strict=True)
         self.connection = sqlite3.connect(
-            f"{database_path.resolve(strict=True).as_uri()}?mode=ro&immutable=1",
+            f"{self.database_path.as_uri()}?mode=ro&immutable=1",
             uri=True,
         )
         self.connection.row_factory = sqlite3.Row
@@ -39,6 +45,12 @@ class ViewerQueries:
         self.connection.close()
 
     def counts(self) -> dict[str, int]:
+        if self.schema_version == 4:
+            reader = ResultReader(self.database_path)
+            try:
+                return reader.counts()
+            finally:
+                reader.close()
         tables = [
             "documents",
             "strings",
@@ -85,13 +97,18 @@ class ViewerQueries:
         if sort not in allowed_sorts[category]:
             raise ViewerQueryError("invalid group sort")
         offset = (page - 1) * page_size
-        rows, total = (
-            self._fetch_exact_page(page_size, offset, min_length, min_documents, sort)
-            if category == "exact"
-            else self._fetch_similar_page(
-                page_size, offset, min_length, min_documents, sort
+        if self.schema_version == 4:
+            rows, total = self._fetch_v4_page(
+                category, page_size, offset, min_length, min_documents, sort
             )
-        )
+        else:
+            rows, total = (
+                self._fetch_exact_page(page_size, offset, min_length, min_documents, sort)
+                if category == "exact"
+                else self._fetch_similar_page(
+                    page_size, offset, min_length, min_documents, sort
+                )
+            )
         items = [dict(row) for row in rows]
         return {
             "category": category,
@@ -103,6 +120,12 @@ class ViewerQueries:
         }
 
     def fetch_group_detail(self, category: str, group_id: str) -> dict[str, Any]:
+        if self.schema_version == 4:
+            reader = ResultReader(self.database_path)
+            try:
+                return reader.fetch_group_detail(category, group_id)
+            finally:
+                reader.close()
         if category == "exact":
             return self._fetch_exact_detail(group_id)
         if category == "similar":
@@ -116,6 +139,7 @@ class ViewerQueries:
         *,
         radius: int = 2,
         expanded_block: int | None = None,
+        occurrence_id: int | None = None,
     ) -> dict[str, Any]:
         if block_index < 0 or not 0 <= radius <= 5:
             raise ViewerQueryError("invalid context range")
@@ -123,6 +147,35 @@ class ViewerQueries:
         end = block_index + radius
         if expanded_block is not None and not start <= expanded_block <= end:
             raise ViewerQueryError("expanded block is outside context")
+        if self.schema_version == 4 and occurrence_id is not None:
+            if occurrence_id <= 0:
+                raise ViewerQueryError("invalid occurrence id")
+            target_rows = self.connection.execute(
+                """SELECT DISTINCT sb.source_block_index
+                FROM occurrences o
+                JOIN occurrence_spans sp ON sp.occurrence_id = o.occurrence_id
+                JOIN source_blocks sb ON sb.source_block_id = sp.source_block_id
+                WHERE o.occurrence_id = ? AND o.document_id = ?
+                ORDER BY sb.source_block_index""",
+                (occurrence_id, document_id),
+            ).fetchall()
+            if not target_rows:
+                raise KeyError("context occurrence does not exist")
+            target_indexes = {int(row[0]) for row in target_rows}
+            start = max(min(target_indexes) - radius, 0)
+            end = max(target_indexes) + radius
+            if end - start + 1 > 100:
+                raise ViewerQueryError("cross-block context exceeds viewer budget")
+            if expanded_block is not None and not start <= expanded_block <= end:
+                raise ViewerQueryError("expanded block is outside context")
+            return self._fetch_structured_context(
+                document_id,
+                target_indexes,
+                start=start,
+                end=end,
+                radius=radius,
+                expanded_block=expanded_block,
+            )
         if self.schema_version >= 2:
             return self._fetch_v2_context(
                 document_id,
@@ -181,6 +234,25 @@ class ViewerQueries:
         ).fetchone()
         if target is None:
             raise KeyError("context target does not exist")
+        return self._fetch_structured_context(
+            document_id,
+            {source_block_index},
+            start=start,
+            end=end,
+            radius=radius,
+            expanded_block=expanded_block,
+        )
+
+    def _fetch_structured_context(
+        self,
+        document_id: str,
+        target_indexes: set[int],
+        *,
+        start: int,
+        end: int,
+        radius: int,
+        expanded_block: int | None,
+    ) -> dict[str, Any]:
         rows = self.connection.execute(
             """SELECT sb.source_block_id, sb.document_id,
                       sb.source_block_index AS block_index, sb.block_kind,
@@ -207,11 +279,12 @@ class ViewerQueries:
                     "end": int(item.pop("source_end")),
                 }
             ]
-            item["is_target"] = int(item["block_index"]) == source_block_index
+            item["is_target"] = int(item["block_index"]) in target_indexes
             item["truncated"] = int(item["char_length"]) > len(str(item["text"]))
         return {
             "document_id": document_id,
-            "target_block_index": source_block_index,
+            "target_block_index": min(target_indexes),
+            "target_block_indexes": sorted(target_indexes),
             "radius": radius,
             "blocks": items,
         }
@@ -241,6 +314,68 @@ class ViewerQueries:
                   GROUP BY eg.group_id
                   HAVING COUNT(DISTINCT o.document_id) >= ?"""
         parameters = (VIEW_PREVIEW_CHARS, min_length, min_documents)
+        total = int(
+            self.connection.execute(
+                f"SELECT COUNT(*) FROM ({base})", parameters
+            ).fetchone()[0]
+        )
+        rows = self.connection.execute(
+            f"{base} ORDER BY {order} LIMIT ? OFFSET ?",
+            (*parameters, limit, offset),
+        ).fetchall()
+        return rows, total
+
+    def _fetch_v4_page(
+        self,
+        category: str,
+        limit: int,
+        offset: int,
+        min_length: int,
+        min_documents: int,
+        sort: str,
+    ) -> tuple[Sequence[sqlite3.Row], int]:
+        value_name = "max_primary_value"
+        order = {
+            "default": f"document_count DESC, char_length DESC, {value_name} ASC, g.group_id",
+            "length_asc": "char_length ASC, g.group_id",
+            "length_desc": "char_length DESC, g.group_id",
+            "distance_asc": f"{value_name} ASC, g.group_id",
+            "distance_desc": f"{value_name} DESC, g.group_id",
+        }[sort]
+        base = """SELECT g.group_id,
+                         representative.item_kind,
+                         substr(s.text, 1, ?) AS text_preview,
+                         substr(s.text, 1, ?) AS representative_preview,
+                         s.char_length,
+                         COUNT(DISTINCT o.document_id) AS document_count,
+                         COUNT(DISTINCT m.item_id) AS member_count,
+                         COUNT(DISTINCT o.occurrence_id) AS occurrence_count,
+                         CASE WHEN MIN(e.score_direction) = 'higher'
+                              THEN MIN(e.primary_value)
+                              ELSE MAX(e.primary_value) END AS max_primary_value,
+                         CASE WHEN MIN(e.score_direction) = 'higher'
+                              THEN MIN(e.primary_value)
+                              ELSE MAX(e.primary_value) END AS max_distance,
+                         MIN(e.primary_metric) AS primary_metric,
+                         MIN(e.score_direction) AS score_direction
+                  FROM match_groups g
+                  JOIN group_members m ON m.group_id = g.group_id
+                  JOIN occurrences o ON o.item_id = m.item_id
+                  JOIN match_items representative
+                    ON representative.item_id = g.representative_item_id
+                  JOIN strings s ON s.string_id = representative.canonical_string_id
+                  LEFT JOIN group_evidence ge ON ge.group_id = g.group_id
+                  LEFT JOIN evidence_edges e ON e.edge_id = ge.edge_id
+                  WHERE g.category = ? AND s.char_length >= ?
+                  GROUP BY g.group_id
+                  HAVING COUNT(DISTINCT o.document_id) >= ?"""
+        parameters = (
+            VIEW_PREVIEW_CHARS,
+            VIEW_PREVIEW_CHARS,
+            category,
+            min_length,
+            min_documents,
+        )
         total = int(
             self.connection.execute(
                 f"SELECT COUNT(*) FROM ({base})", parameters
@@ -374,6 +509,18 @@ class ViewerQueries:
         evidence_by_member: dict[int, dict[str, Any]] = {}
         for edge_row in edge_rows:
             edge = dict(edge_row)
+            edge.update(
+                {
+                    "evidence_type": "score_evidence",
+                    "verifier": "simhash-v1",
+                    "primary_metric": edge["metric"],
+                    "metric_label": metric_label(str(edge["metric"])),
+                    "primary_value": edge["distance"],
+                    "score_direction": "lower",
+                    "metrics": {edge["metric"]: edge["distance"]},
+                    "alignment_ops": [],
+                }
+            )
             left = int(edge["left_string_id"])
             right = int(edge["right_string_id"])
             if left == representative_id:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Literal, Mapping
 
 
 @dataclass(frozen=True)
@@ -103,6 +103,32 @@ class EvidenceEdge:
     left_string_id: int
     right_string_id: int
     distance: int
+
+
+@dataclass(frozen=True)
+class AlignmentOp:
+    """One coalesced edit operation over two canonical item strings."""
+
+    op: Literal["equal", "replace", "insert", "delete"]
+    left_start: int
+    left_end: int
+    right_start: int
+    right_end: int
+
+
+@dataclass(frozen=True)
+class EvidenceRecord:
+    """Algorithm-neutral, direction-aware evidence persisted in schema v4."""
+
+    left_item_id: int
+    right_item_id: int
+    verifier: str
+    primary_metric: str
+    primary_value: float
+    threshold: float
+    score_direction: Literal["lower", "higher"]
+    metrics: tuple[tuple[str, float], ...] = ()
+    alignment_ops: tuple[AlignmentOp, ...] = ()
 
 
 @dataclass(frozen=True)

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
+from govdoc_compare.config import LocalReuseConfig, RunLimits
 from govdoc_compare.cli import main
 from govdoc_compare.errors import (
     BudgetExceededError,
@@ -19,17 +21,21 @@ def _arguments(tmp_path) -> list[str]:
         "run",
         "--case-id",
         "synthetic-2",
+        "--algorithm",
+        "structured-simhash",
+        "--comparison-id",
+        "cmp-synthetic-2",
         "--input",
         f"d0001={tmp_path / 'first.md'}",
         "--input",
         f"d0002={tmp_path / 'second.md'}",
         "--output",
-        str(tmp_path / "experiments" / "results" / "output"),
+        str(tmp_path / "experiments" / "results" / "structured-simhash" / "output"),
     ]
 
 
 def test_cli_prints_safe_completion_summary(tmp_path, monkeypatch, capsys) -> None:
-    output = tmp_path / "experiments" / "results" / "output"
+    output = tmp_path / "experiments" / "results" / "structured-simhash" / "output"
 
     def complete(*args, **kwargs):
         return RunSummary(
@@ -45,6 +51,8 @@ def test_cli_prints_safe_completion_summary(tmp_path, monkeypatch, capsys) -> No
     payload = json.loads(capsys.readouterr().out)
     assert payload == {
         "case_id": "synthetic-2",
+        "comparison_id": "cmp-synthetic-2",
+        "algorithm_id": "structured-simhash",
         "status": "completed",
         "output": str(output),
         "counts": {"documents": 2},
@@ -84,6 +92,10 @@ def test_cli_rejects_malformed_document_mapping(capsys) -> None:
             "run",
             "--case-id",
             "synthetic-2",
+            "--algorithm",
+            "structured-simhash",
+            "--comparison-id",
+            "cmp-synthetic-2",
             "--input",
             "missing-separator",
             "--output",
@@ -93,3 +105,133 @@ def test_cli_rejects_malformed_document_mapping(capsys) -> None:
 
     assert exit_code == 2
     assert "DOCUMENT_ID=PATH" in capsys.readouterr().err
+
+
+def test_cli_requires_algorithm_and_comparison_id(tmp_path, capsys) -> None:
+    with pytest.raises(SystemExit, match="2"):
+        main(
+            [
+                "run",
+                "--case-id",
+                "synthetic-2",
+                "--input",
+                f"d0001={tmp_path / 'first.md'}",
+                "--output",
+                "experiments/results/output",
+            ]
+        )
+
+    stderr = capsys.readouterr().err
+    assert "--algorithm" in stderr
+    assert "--comparison-id" in stderr
+
+
+def test_cli_local_reuse_requires_every_parameter_and_rejects_hamming(
+    tmp_path, capsys
+) -> None:
+    arguments = _arguments(tmp_path)
+    algorithm_index = arguments.index("structured-simhash")
+    arguments[algorithm_index] = "local-reuse"
+
+    with pytest.raises(SystemExit, match="2"):
+        main(arguments)
+    assert "requires explicit parameters" in capsys.readouterr().err
+
+    arguments.extend(
+        [
+            "--hamming-threshold",
+            "10",
+            "--stream-scope",
+            "all",
+            "--kgram-chars",
+            "4",
+            "--window-hashes",
+            "3",
+            "--min-match-chars",
+            "12",
+            "--max-seed-gap-chars",
+            "24",
+            "--max-diagonal-drift-chars",
+            "8",
+            "--alignment-band-chars",
+            "24",
+            "--max-edit-ratio",
+            "0.25",
+            "--max-seed-pair-product-per-key",
+            "100",
+            "--max-seed-pairs",
+            "10000",
+            "--max-alignment-candidates",
+            "1000",
+        ]
+    )
+    with pytest.raises(SystemExit, match="2"):
+        main(arguments)
+    assert "hamming" in capsys.readouterr().err
+
+
+def test_cli_passes_the_complete_local_configuration(tmp_path, monkeypatch) -> None:
+    arguments = _arguments(tmp_path)
+    arguments[arguments.index("structured-simhash")] = "local-reuse"
+    output_index = arguments.index("--output") + 1
+    output = tmp_path / "experiments" / "results" / "local-reuse" / "output"
+    arguments[output_index] = str(output)
+    values = {
+        "stream_scope": "prose",
+        "kgram_chars": 4,
+        "window_hashes": 3,
+        "min_match_chars": 12,
+        "max_seed_gap_chars": 24,
+        "max_diagonal_drift_chars": 8,
+        "alignment_band_chars": 24,
+        "max_edit_ratio": 0.25,
+        "max_seed_pair_product_per_key": 100,
+        "max_seed_pairs": 10_000,
+        "max_alignment_candidates": 1_000,
+    }
+    for name, value in values.items():
+        arguments.extend([f"--{name.replace('_', '-')}", str(value)])
+    captured: dict[str, object] = {}
+
+    def complete(*args, **kwargs):
+        captured.update(kwargs)
+        return RunSummary("synthetic-2", output, "completed", {"documents": 2})
+
+    monkeypatch.setattr("govdoc_compare.cli.run_compare", complete)
+
+    assert main(arguments) == 0
+    assert captured["algorithm"] == LocalReuseConfig(**values)
+
+
+def test_cli_passes_explicit_unbounded_run_limits(tmp_path, monkeypatch) -> None:
+    arguments = _arguments(tmp_path)
+    arguments.extend(
+        ["--no-timeout", "--no-result-byte-limit", "--max-blocks", "120000"]
+    )
+    captured: dict[str, object] = {}
+
+    def complete(*args, **kwargs):
+        captured.update(kwargs)
+        return RunSummary(
+            "synthetic-2",
+            Path(arguments[arguments.index("--output") + 1]),
+            "completed",
+            {"documents": 2},
+        )
+
+    monkeypatch.setattr("govdoc_compare.cli.run_compare", complete)
+
+    assert main(arguments) == 0
+    assert captured["limits"] == RunLimits(
+        max_blocks=120_000,
+        max_result_bytes=None,
+        timeout_seconds=None,
+    )
+
+
+def test_cli_rejects_timeout_value_with_no_timeout(tmp_path) -> None:
+    arguments = _arguments(tmp_path)
+    arguments.extend(["--timeout-seconds", "10", "--no-timeout"])
+
+    with pytest.raises(SystemExit, match="2"):
+        main(arguments)

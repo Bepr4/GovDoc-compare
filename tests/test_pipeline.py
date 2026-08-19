@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from govdoc_compare.config import CompareConfig
+from govdoc_compare.config import RunLimits, StructuredSimHashConfig
 from govdoc_compare.errors import (
     BudgetExceededError,
     CompareError,
@@ -13,7 +13,7 @@ from govdoc_compare.errors import (
     UnsupportedStudyScaleError,
 )
 from govdoc_compare.models import InputDocument
-from govdoc_compare.pipeline import _result_byte_budget, run_compare
+from govdoc_compare.pipeline import _result_byte_budget, run_compare as _run_compare
 from govdoc_compare.storage import ResultReader
 from govdoc_compare.viewer.queries import ViewerQueries
 
@@ -43,6 +43,27 @@ def _write_inputs(tmp_path: Path, first: str, second: str) -> list[InputDocument
     return [InputDocument("d0001", first_path), InputDocument("d0002", second_path)]
 
 
+def _output(workspace: Path, name: str) -> Path:
+    return workspace / "experiments" / "results" / "structured-simhash" / name
+
+
+def run_compare(
+    documents: list[InputDocument],
+    output: Path,
+    limits: RunLimits,
+    *,
+    case_id: str,
+):
+    return _run_compare(
+        documents,
+        output,
+        case_id=case_id,
+        comparison_id=f"cmp-{case_id}",
+        limits=limits,
+        algorithm=StructuredSimHashConfig(),
+    )
+
+
 def test_pipeline_publishes_complete_result_and_safe_manifests(
     tmp_path, monkeypatch
 ) -> None:
@@ -52,15 +73,31 @@ def test_pipeline_publishes_complete_result_and_safe_manifests(
         "短\n\n共同条款内容足够长\n\nabcdefghij common suffix\n\nunique first",
         "短\n\n共同条款内容足够长\n\nabcdefghij common suffiy\n\nunique second",
     )
-    output = workspace / "experiments" / "results" / "success"
+    output = _output(workspace, "success")
 
-    summary = run_compare(documents, output, CompareConfig(), case_id="synthetic-2")
+    summary = run_compare(documents, output, RunLimits(), case_id="synthetic-2")
 
     assert summary.status == "completed"
     assert (output / "result.sqlite3").is_file()
     manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["status"] == "completed"
-    assert len(manifest["algorithms"]["implementation_sha256"]) == 64
+    assert manifest["schema_version"] == 2
+    assert manifest["comparison_id"] == "cmp-synthetic-2"
+    assert manifest["algorithm"]["id"] == "structured-simhash"
+    assert manifest["algorithm"]["version"] == "structured-simhash-v1"
+    assert manifest["algorithm"]["components"]["grouping"] == (
+        "maximal-matching-star-v1"
+    )
+    assert manifest["algorithm"]["result_schema"] == 4
+    assert set(manifest["stage_seconds"]) == {
+        "created",
+        "ingesting",
+        "matching",
+        "grouping",
+        "validating",
+        "completed",
+    }
+    assert len(manifest["algorithm"]["implementation_sha256"]) == 64
     assert all("path" not in document for document in manifest["documents"])
     assert all(
         "first.md" not in file.read_text(encoding="utf-8", errors="ignore")
@@ -86,8 +123,8 @@ def test_pipeline_failure_removes_sensitive_result_and_publishes_failure(
 ) -> None:
     workspace = _prepare_workspace(tmp_path, monkeypatch)
     documents = _write_inputs(workspace, "secret-alpha", "secret-beta")
-    output = workspace / "experiments" / "results" / "failure"
-    config = CompareConfig(timeout_seconds=0.000001)
+    output = _output(workspace, "failure")
+    config = RunLimits(timeout_seconds=0.000001)
 
     with pytest.raises(BudgetExceededError):
         run_compare(documents, output, config, case_id="timeout")
@@ -103,13 +140,13 @@ def test_pipeline_rejects_existing_output_and_short_similar_boundary(
 ) -> None:
     workspace = _prepare_workspace(tmp_path, monkeypatch)
     documents = _write_inputs(workspace, "12345678", "12345679")
-    output = workspace / "experiments" / "results" / "boundary"
+    output = _output(workspace, "boundary")
 
-    summary = run_compare(documents, output, CompareConfig(), case_id="boundary")
+    summary = run_compare(documents, output, RunLimits(), case_id="boundary")
 
     assert summary.counts["fingerprints"] == 2
     with pytest.raises(InvalidInputError):
-        run_compare(documents, output, CompareConfig(), case_id="boundary")
+        run_compare(documents, output, RunLimits(), case_id="boundary")
 
 
 def test_pipeline_rejects_output_outside_results(tmp_path, monkeypatch) -> None:
@@ -121,7 +158,7 @@ def test_pipeline_rejects_output_outside_results(tmp_path, monkeypatch) -> None:
         run_compare(
             documents,
             outside_parent / "result",
-            CompareConfig(),
+            RunLimits(),
             case_id="outside",
         )
 
@@ -149,8 +186,8 @@ def test_pipeline_rejects_symlinked_experiments_root(tmp_path, monkeypatch) -> N
     with pytest.raises(InvalidInputError):
         run_compare(
             documents,
-            workspace / "experiments" / "results" / "symlinked",
-            CompareConfig(),
+            workspace / "experiments" / "results" / "structured-simhash" / "symlinked",
+            RunLimits(),
             case_id="symlinked",
         )
 
@@ -162,7 +199,7 @@ def test_pipeline_cleans_staging_when_temporary_root_creation_fails(
 ) -> None:
     workspace = _prepare_workspace(tmp_path, monkeypatch)
     documents = _write_inputs(workspace, "alpha", "beta")
-    output = workspace / "experiments" / "results" / "initialization-failure"
+    output = _output(workspace, "initialization-failure")
     original_mkdtemp = __import__("tempfile").mkdtemp
     call_count = 0
 
@@ -177,14 +214,14 @@ def test_pipeline_cleans_staging_when_temporary_root_creation_fails(
 
     with pytest.raises(CompareError):
         run_compare(
-            documents, output, CompareConfig(), case_id="initialization-failure"
+            documents, output, RunLimits(), case_id="initialization-failure"
         )
 
     assert output.is_dir()
     assert sorted(path.name for path in output.iterdir()) == ["failure.json"]
     assert not any(
         path.name.startswith(".initialization-failure.staging-")
-        for path in (workspace / "experiments" / "results").iterdir()
+        for path in (workspace / "experiments" / "results" / "structured-simhash").iterdir()
     )
 
 
@@ -210,10 +247,10 @@ def test_pipeline_accepts_two_documents_with_identical_content(
 ) -> None:
     workspace = _prepare_workspace(tmp_path, monkeypatch)
     documents = _write_inputs(workspace, "same block", "same block")
-    output = workspace / "experiments" / "results" / "duplicate-content"
+    output = _output(workspace, "duplicate-content")
 
     summary = run_compare(
-        documents, output, CompareConfig(), case_id="duplicate-content"
+        documents, output, RunLimits(), case_id="duplicate-content"
     )
 
     assert summary.counts["exact_groups"] == 1
@@ -227,9 +264,9 @@ def test_pipeline_accepts_two_documents_with_identical_content(
 def test_pipeline_accepts_empty_documents_and_no_matches(tmp_path, monkeypatch) -> None:
     workspace = _prepare_workspace(tmp_path, monkeypatch)
     documents = _write_inputs(workspace, "", "")
-    output = workspace / "experiments" / "results" / "empty"
+    output = _output(workspace, "empty")
 
-    summary = run_compare(documents, output, CompareConfig(), case_id="empty")
+    summary = run_compare(documents, output, RunLimits(), case_id="empty")
 
     assert summary.counts["blocks"] == 0
     assert summary.counts["exact_groups"] == 0
@@ -256,10 +293,10 @@ def test_pipeline_matches_table_rows_but_retains_original_table_context(
         f"注：    特此声明\n\n第49页 共58页\n\n{first_table}\n\n非表格普通正文甲内容",
         f"注：    特此声明\n\n第49页 共58页\n\n{second_table}\n\n非表格普通正文乙内容",
     )
-    output = workspace / "experiments" / "results" / "structured-table"
+    output = _output(workspace, "structured-table")
 
     summary = run_compare(
-        documents, output, CompareConfig(), case_id="structured-table"
+        documents, output, RunLimits(), case_id="structured-table"
     )
 
     assert summary.counts["exact_groups"] == 2
@@ -303,10 +340,10 @@ def test_pipeline_matches_recovered_table_rows_and_marks_the_source(
         "<table><tr><td>修复后的第一列内容<td>修复后的第二列内容</table>"
     )
     documents = _write_inputs(workspace, recovered_table, recovered_table)
-    output = workspace / "experiments" / "results" / "recovered-table"
+    output = _output(workspace, "recovered-table")
 
     summary = run_compare(
-        documents, output, CompareConfig(), case_id="recovered-table"
+        documents, output, RunLimits(), case_id="recovered-table"
     )
 
     assert summary.counts["exact_groups"] == 1
@@ -334,10 +371,10 @@ def test_pipeline_keeps_same_document_duplicates_out_of_exact(
         "repeated block\n\nrepeated block",
         "completely unrelated material",
     )
-    output = workspace / "experiments" / "results" / "same-document-duplicates"
+    output = _output(workspace, "same-document-duplicates")
 
     summary = run_compare(
-        documents, output, CompareConfig(), case_id="same-document-duplicates"
+        documents, output, RunLimits(), case_id="same-document-duplicates"
     )
 
     assert summary.counts["blocks"] == 3
@@ -349,8 +386,8 @@ def test_pipeline_rejects_overlong_source_block_and_cleans_result(
 ) -> None:
     workspace = _prepare_workspace(tmp_path, monkeypatch)
     documents = _write_inputs(workspace, "12345", "abcde")
-    output = workspace / "experiments" / "results" / "overlong"
-    config = CompareConfig(max_source_block_codepoints=4)
+    output = _output(workspace, "overlong")
+    config = RunLimits(max_source_block_codepoints=4)
 
     with pytest.raises(UnsupportedStudyScaleError):
         run_compare(documents, output, config, case_id="overlong")
@@ -363,8 +400,8 @@ def test_pipeline_enforces_result_byte_budget_and_cleans_result(
 ) -> None:
     workspace = _prepare_workspace(tmp_path, monkeypatch)
     documents = _write_inputs(workspace, "alpha", "beta")
-    output = workspace / "experiments" / "results" / "result-budget"
-    config = CompareConfig(max_result_bytes=1)
+    output = _output(workspace, "result-budget")
+    config = RunLimits(max_result_bytes=1)
 
     with pytest.raises(BudgetExceededError, match="result byte budget exceeded"):
         run_compare(documents, output, config, case_id="result-budget")
@@ -372,7 +409,26 @@ def test_pipeline_enforces_result_byte_budget_and_cleans_result(
     assert sorted(path.name for path in output.iterdir()) == ["failure.json"]
 
 
+def test_pipeline_can_explicitly_disable_time_and_result_byte_budgets(
+    tmp_path, monkeypatch
+) -> None:
+    workspace = _prepare_workspace(tmp_path, monkeypatch)
+    documents = _write_inputs(workspace, "alpha", "beta")
+    output = _output(workspace, "unbounded-result")
+    limits = RunLimits(timeout_seconds=None, max_result_bytes=None)
+
+    summary = run_compare(documents, output, limits, case_id="unbounded-result")
+
+    assert summary.status == "completed"
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["config"]["limits"]["timeout_seconds"] is None
+    assert manifest["config"]["limits"]["max_result_bytes"] is None
+    assert "result_bytes" in manifest["sizes"]
+    assert "result_budget_bytes" not in manifest["sizes"]
+
+
 def test_result_byte_budget_uses_minimum_seven_times_and_absolute_limit() -> None:
+    assert _result_byte_budget(1, None) is None
     assert _result_byte_budget(1, 100 * 1024**2) == 5 * 1024**2
     assert _result_byte_budget(2 * 1024**2, 100 * 1024**2) == 14 * 1024**2
     assert _result_byte_budget(20 * 1024**2, 100 * 1024**2) == 100 * 1024**2

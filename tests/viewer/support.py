@@ -112,8 +112,9 @@ def create_completed_run(results_root: Path, run_id: str = "sample-run") -> Path
         ),
         threshold=10,
     )
+    storage.prune_ungrouped_items()
     storage.validate()
-    storage.checkpoint_and_close()
+    storage.compact_and_close()
 
     manifest = {
         "schema_version": 3,

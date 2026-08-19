@@ -1,7 +1,7 @@
-# 运行结构感知匹配候选
+# 运行两套 compare 研究算法
 
-> **已验证：2026-08-14。更新触发点。** CLI、安装方式、输出目录、benchmark 参数、预算或结果检查命令
-> 改变时，必须同步重验并更新本文。
+> **已验证：2026-08-19。更新触发点。** CLI、输出目录、算法参数、benchmark 或安全检查命令改变时，
+> 必须同步重验并更新本文。
 
 本指南只运行本仓库研究代码。输入 Markdown 保持只读，结果写入被 Git 忽略的 `experiments/`；不要提交
 真实路径、文件名、manifest 或结果库。
@@ -12,55 +12,218 @@
 conda run -n GovDoc-SaaS python -m pip install --no-deps -e .
 conda run -n GovDoc-SaaS python -m govdoc_compare --help
 conda run -n GovDoc-SaaS python -m pytest -q
+cd viewer-ui && npm ci && npm run test && npm run build && cd ..
 ```
 
 未设置 `GOVDOC_COMPARE_DATA_ROOT` 时，真实数据测试显示为 skip，不是失败。
 
-## 2. 运行一个任务
+## 2. 运行结构化 SimHash
+
+算法和 comparison ID 都没有默认值。输出必须正好位于对应算法父目录下一层，且尚不存在：
 
 ```bash
 conda run -n GovDoc-SaaS python -m govdoc_compare run \
+  --algorithm structured-simhash \
+  --comparison-id study-20260816-local-check \
   --case-id local-check \
+  --hamming-threshold 10 \
   --input d0001=/read-only/path/a.md \
   --input d0002=/read-only/path/b.md \
-  --output experiments/results/local-check
+  --output experiments/results/structured-simhash/study-v1-local-check-r1
 ```
 
-输出目录必须尚不存在且位于 `experiments/results/`。成功目录含 `result.sqlite3`、`manifest.json` 和
-`summary.json`。manifest 含输入摘要，整个目录仍是敏感实验材料。
+## 3. 运行局部复用
 
-安全检查只打印计数和资源指标：
+局部算法的 stream 范围和全部数值参数必须显式提供。design `0013` 的正文候选使用 `prose`；需要复现
+2026-08-17 及更早的正文加表格基线时改为 `all`。下面只是一组可复现实验参数，不是产品默认值：
+
+```bash
+conda run -n GovDoc-SaaS python -m govdoc_compare run \
+  --algorithm local-reuse \
+  --comparison-id study-20260816-local-check \
+  --case-id local-check \
+  --stream-scope prose \
+  --kgram-chars 16 \
+  --window-hashes 8 \
+  --min-match-chars 48 \
+  --max-seed-gap-chars 256 \
+  --max-diagonal-drift-chars 64 \
+  --alignment-band-chars 96 \
+  --max-edit-ratio 0.20 \
+  --max-seed-pair-product-per-key 100000 \
+  --max-seed-pairs 5000000 \
+  --max-alignment-candidates 250000 \
+  --input d0001=/read-only/path/a.md \
+  --input d0002=/read-only/path/b.md \
+  --output experiments/results/local-reuse/study-v1-local-check-r1
+```
+
+两次命令的 `comparison_id` 相同，case 和输入摘要也相同时，查看器才把它们列为可切换对照。ID 只能含安全
+字符，不能写客户名、文件名或路径。
+
+成功目录含 `result.sqlite3`、`manifest.json` 和 `summary.json`。安全检查只打印匿名计数和资源指标：
 
 ```bash
 conda run -n GovDoc-SaaS python research/inspect_result.py \
-  experiments/results/local-check
+  experiments/results/local-reuse/study-v1-local-check-r1
 ```
 
-## 3. 七个真实用例各跑一次
+## 4. 对真实用例运行 sibling benchmark
 
-批量运行预计超过一分钟，放入可观察 tmux：
+预计超过一分钟，必须放入可观察 tmux。`--algorithm` 可重复；同一 case/轮次会自动给两种算法生成相同
+comparison ID：
 
 ```bash
-tmux new-session -s govdoc-structured-v1
+tmux new-session -s govdoc-compare-v4
 conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
-  --data-root /read-only/compare-root \
+  --data-root /home/lihaoze/gov_test_data/compare \
   --runs 1 \
-  --output-prefix structured-final-v1
+  --output-prefix dual-study \
+  --algorithm structured-simhash \
+  --algorithm local-reuse \
+  --hamming-threshold 10 \
+  --stream-scope prose \
+  --kgram-chars 16 \
+  --window-hashes 8 \
+  --min-match-chars 48 \
+  --max-seed-gap-chars 256 \
+  --max-diagonal-drift-chars 64 \
+  --alignment-band-chars 96 \
+  --max-edit-ratio 0.20 \
+  --max-seed-pair-product-per-key 100000 \
+  --max-seed-pairs 5000000 \
+  --max-alignment-candidates 250000
 ```
 
-benchmark 每个任务使用独立 Python 进程，只打印匿名用例、计数和资源指标。汇总写入
-`experiments/results/`。单轮耗时不得表述为均值或稳定性能结论。
+每个任务使用独立 Python 进程，只打印匿名用例、算法、计数和资源指标。单轮耗时不能表述为均值或稳定性能。
 
-## 4. 失败判断
+2026-08-16 使用相同数值参数和当时隐含的 `stream_scope=all`、`--output-prefix dual-seven`，对七个真实用例的
+两套算法各尝试一次。结果如下：
+
+| 用例 | `structured-simhash` | `local-reuse` |
+|---|---|---|
+| `001-2` | 成功，10.58 秒 | 失败，matching 超过 300 秒墙钟预算 |
+| `002-21` | 失败，结果字节预算超限 | 失败，block 数超过当前研究包络 |
+| `003-10` | 失败，结果字节预算超限 | 失败，matching 超过 300 秒墙钟预算 |
+| `004-2` | 成功，2.25 秒 | 成功，135.03 秒 |
+| `005-3` | 成功，7.56 秒 | 失败，matching 超过 300 秒墙钟预算 |
+| `006-3` | 失败，结果字节预算超限 | 成功，70.84 秒 |
+| `007-4` | 成功，4.68 秒 | 失败，matching 超过 300 秒墙钟预算 |
+
+`research/benchmark.py` 现在会在单个运行失败后继续尝试本次选择的其他算法、轮次和用例，并在全部结束后
+统一返回非零。每个失败仍是独立失败结果，不会与完成运行形成可切换 sibling。上表记录的是修改调度行为前
+的首轮事实：当时对 `002-21`、`003-10`、`006-3` 分别做过仅含 `local-reuse` 的补跑，只有 `004-2` 的两套
+完成运行通过 comparison/case/摘要校验。单轮结果只能说明当前工程包络与性能，不能代替文本关系质量或
+律师复核价值评估。
+
+### 4.1 读取性能诊断
+
+local-reuse 成功 manifest 和失败 schema v3 都会保存匿名 `component_seconds` 与工作量计数。排查 300 秒
+超时时先看最后一个子阶段，再结合：
+
+- `alignment_cells`、`alignments_completed` 和 `alignment_candidates` 判断局部对齐完成比例；
+- `current_alignment_*` 判断是否停在一个长窗口内部；
+- `chain_*_scanned` 与 `chain_endpoint_candidates` 判断位置链范围查询成本；
+- `stream_chars` 与 `stream_building` 判断来源映射成本。
+
+失败目录仍只能包含 `failure.json`，不得为了调试保留 staging 数据库或打印原文。2026-08-16 使用本指南固定
+参数得到的首轮诊断与计数口径见
+`../reference/local-reuse-performance-diagnostics-2026-08-16.md`。
+
+同日的第二轮等价存储优化沿用上述参数和单进程、单线程、300 秒条件。`004-2` 和 `006-3`
+分别在 22.99 秒和 22.94 秒完成，规范数据库与优化前逐表一致。`005-3` 在 177.15 秒内完成
+matching，但结果字节预算超限；`001-2`、`003-10` 和 `007-4` 仍超时。这些是单次实验事实，不是
+性能保证；完整子阶段和工作量见上述 reference。
+
+### 4.2 显式运行无墙钟和结果字节上限实验
+
+`--no-timeout` 和 `--no-result-byte-limit` 只用于经 design 批准的长时研究。它们不关闭内存、seed、
+candidate、edge spool、页面体积或物理磁盘边界。`--max-blocks` 默认仍为 100,000；下面的 120,000
+是 design `0012` 为覆盖 `002-21` 已观测 108,209 blocks 选择的有限包络。
+
+2026-08-17 实际验证的七例串行命令为：
+
+```bash
+tmux new-session -d -s govdoc-local-unbounded \
+  "cd /home/lihaoze/work/GovDoc-compare && \
+  conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
+    --data-root /home/lihaoze/gov_test_data/compare \
+    --runs 1 \
+    --output-prefix local-unbounded \
+    --algorithm local-reuse \
+    --stream-scope all \
+    --no-timeout \
+    --no-result-byte-limit \
+    --max-blocks 120000 \
+    --kgram-chars 16 \
+    --window-hashes 8 \
+    --min-match-chars 48 \
+    --max-seed-gap-chars 256 \
+    --max-diagonal-drift-chars 64 \
+    --alignment-band-chars 96 \
+    --max-edit-ratio 0.20 \
+    --max-seed-pair-product-per-key 100000 \
+    --max-seed-pairs 5000000 \
+    --max-alignment-candidates 250000 \
+    > experiments/tmp/local-unbounded-20260817.log 2>&1"
+```
+
+运行前确认同名 tmux 会话和日志不存在，并检查物理磁盘余量。本次七例都成功，串行累计
+约 63 分 27 秒；完整指标、预算反事实和完整性检查见
+`../reference/local-reuse-unbounded-full-run-2026-08-17.md`。
+
+首轮三个 `structured-simhash` 结果预算失败的根因是：v4 在删除未成组 item 后没有压实 SQLite，物理文件仍
+包含 freelist 空闲页，而预算按整个文件大小计算。发布流程增加 `VACUUM` 后，使用相同算法参数、300 秒时间
+预算和 7 倍结果预算，以 `--output-prefix compact-retry` 各重跑一次：
+
+| 用例 | 结果 | 耗时 | 压实后结果 / 预算 |
+|---|---|---:|---:|
+| `002-21` | 成功 | 115.84 秒 | 86,450,176 / 104,857,600 B |
+| `003-10` | 成功 | 55.01 秒 | 52,592,640 / 67,533,725 B |
+| `006-3` | 成功 | 4.65 秒 | 6,791,168 / 8,226,582 B |
+
+三个完成数据库的 `PRAGMA freelist_count` 均为 0，`PRAGMA integrity_check` 均为 `ok`。这证明失败属于结果
+文件生命周期缺陷，不需要放宽已批准的 7 倍动态预算；首次失败记录仍保留，不把修复后的重跑冒充原运行成功。
+
+### 4.3 正文范围实验
+
+2026-08-19 按第 4 节命令的 local-reuse 参数，只选择 `001-2`、`002-21`、`006-3`，使用
+`--stream-scope prose --max-blocks 120000` 串行各运行一次。300 秒墙钟和默认结果字节预算均未关闭：
+
+| 用例 | 结果 | stream building | alignment candidate | 说明 |
+|---|---|---:|---:|---|
+| `001-2` | 300 秒超时 | 0.52 秒 | 140,660 | 正文 alignment 仍未完成 |
+| `002-21` | 300 秒超时 | 4.41 秒 | 51,401 | 表格映射热点消失，正文 alignment 仍未完成 |
+| `006-3` | 11.65 秒完成 | 0.35 秒 | 545 | 88 个正文组，表格只保留为上下文 |
+
+失败目录只含安全 `failure.json`，不得用关闭预算的补跑覆盖这次结论。完整工作量、`all` 兼容检查和 006
+正文结果差异见 `../reference/local-reuse-prose-scope-2026-08-19.md`。
+
+项目负责人随后明确要求只取消墙钟限制再跑一次。复现时沿用同一条 benchmark 命令，增加
+`--no-timeout` 并更换未使用的 `--output-prefix`；不要同时增加 `--no-result-byte-limit`。补跑结果为：
+
+| 用例 | 结果 | 总耗时 | 组 | 结果体积 |
+|---|---|---:|---:|---:|
+| `001-2` | 完成 | 548.75 秒 | 294 | 23,818,240 B |
+| `002-21` | 结果预算失败 | 961.36 秒 | 4,882 | 122,929,152 / 104,857,600 B |
+| `006-3` | 完成 | 10.92 秒 | 88 | 4,726,784 B |
+
+`002-21` 已完成匹配、分组和验证，随后因默认结果预算失败，所以失败目录仍只有 `failure.json`。除非另有批准，
+不要因为已经取消墙钟就顺手关闭结果字节预算。
+
+## 5. 失败判断
 
 | 退出码 | 含义 |
 |---:|---|
 | `0` | 完整成功 |
-| `2` | 输入或配置不合法 |
+| `2` | 输入、算法身份、目录或配置不合法 |
 | `3` | 超出当前研究包络 |
-| `4` | 时间、候选、边、临时空间或结果预算超限 |
+| `4` | 时间、seed/candidate、边、临时空间或结果预算超限 |
 | `5` | 算法、存储或内部一致性错误 |
 
-结果预算同时应用 5 MiB 下限、输入字节数 7 倍动态值和 100 MiB 绝对上限。受控失败目录只应包含
-`failure.json`。若进程被系统强制终止，确认进程已经退出后再检查点前缀 staging 和
-`experiments/tmp/compare-*`，不要误删已完成结果。
+默认结果预算同时应用 5 MiB 下限、输入字节数 7 倍动态值和 100 MiB 绝对上限。只有经 design 批准的
+研究命令才使用 `--no-result-byte-limit`；成功 manifest 仍记录实际 `result_bytes`，且配置中
+`max_result_bytes` 为 `null`。受控失败目录只应包含
+`failure.json`；schema v3 中的 counts、sizes 和 component seconds 都是白名单匿名数值。若进程被系统强制
+终止，确认进程已经退出后再检查对应算法目录内的点前缀 staging 和 `experiments/tmp/compare-*`，不要误删
+已完成结果。

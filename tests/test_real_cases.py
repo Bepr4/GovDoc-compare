@@ -8,7 +8,7 @@ import uuid
 
 import pytest
 
-from govdoc_compare import CompareConfig, run_compare
+from govdoc_compare import RunLimits, StructuredSimHashConfig, run_compare
 from govdoc_compare.candidate import find_verified_edges
 from govdoc_compare.models import CanonicalRecord, EvidenceEdge
 from govdoc_compare.pipeline import _repository_root
@@ -33,11 +33,19 @@ def test_real_case_invariants_and_budgets(case_id: str) -> None:
         _repository_root()
         / "experiments"
         / "results"
+        / "structured-simhash"
         / f"pytest-{case_id}-{uuid.uuid4().hex}"
     )
 
     try:
-        summary = run_compare(documents, output, CompareConfig(), case_id=case_id)
+        summary = run_compare(
+            documents,
+            output,
+            case_id=case_id,
+            comparison_id=f"pytest-{case_id}-{uuid.uuid4().hex[:12]}",
+            limits=RunLimits(),
+            algorithm=StructuredSimHashConfig(),
+        )
         manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
         assert summary.status == "completed"
         assert manifest["elapsed_seconds"] <= 300

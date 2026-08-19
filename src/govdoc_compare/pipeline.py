@@ -1,4 +1,4 @@
-"""Approved single-process compare pipeline with atomic publication."""
+"""Approved two-algorithm research pipeline with atomic publication."""
 
 from __future__ import annotations
 
@@ -18,13 +18,22 @@ from typing import Any
 
 from govdoc_compare.candidate import find_verified_edges
 from govdoc_compare.config import (
+    ALIGNMENT_VERSION,
     EDGE_BATCH_SIZE,
     GROUPING_VERSION,
+    LOCAL_REUSE_VERSION,
+    LOCAL_GROUPING_VERSION,
+    LOCAL_TEXT_STREAM_VERSION,
     MIH_VERSION,
     NORMALIZER_VERSION,
     SIMHASH_VERSION,
+    STRUCTURED_SIMHASH_VERSION,
     TEXT_PARSER_VERSION,
-    CompareConfig,
+    WINNOWING_VERSION,
+    AlgorithmConfig,
+    LocalReuseConfig,
+    RunLimits,
+    StructuredSimHashConfig,
 )
 from govdoc_compare.edge_spool import EdgeSpool
 from govdoc_compare.errors import (
@@ -36,20 +45,35 @@ from govdoc_compare.errors import (
 )
 from govdoc_compare.exact import build_exact_groups
 from govdoc_compare.grouping import build_star_groups, representative_edges
-from govdoc_compare.models import CanonicalRecord, InputDocument, RunSummary
+from govdoc_compare.local_reuse import find_reuse_regions, reverse_alignment_ops
+from govdoc_compare.local_stream import LocalStream, build_local_streams
+from govdoc_compare.models import (
+    CanonicalRecord,
+    EvidenceEdge,
+    EvidenceRecord,
+    InputDocument,
+    RunSummary,
+    StructuredParseResult,
+)
 from govdoc_compare.simhash import TokenHashCache, compute_simhash
 from govdoc_compare.storage import (
     VIEW_PREVIEW_CHARS,
     ResultReader,
     ResultStorage,
     SCHEMA_VERSION,
+    alignment_record,
 )
-from govdoc_compare.telemetry import Telemetry
 from govdoc_compare.structured_text import parse_structured_blocks
+from govdoc_compare.telemetry import Telemetry
+from govdoc_compare.validation import (
+    validate_local_reuse,
+    validate_structured_simhash,
+)
 
 
 _DOCUMENT_ID_RE = re.compile(r"d[0-9]{4}")
-_CASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_ALGORITHMS = {"structured-simhash", "local-reuse"}
 _MAX_PEAK_RSS_BYTES = 4 * 1024**3
 _MAX_DEFAULT_VIEW_BYTES = 2 * 1024**2
 _MAX_PAGE_VIEW_BYTES = 1024**2
@@ -63,34 +87,58 @@ class _PreparedPaths:
     output_dir: Path
 
 
+@dataclass(frozen=True)
+class _PreparedDocument:
+    document_id: str
+    source: str
+    parsed: StructuredParseResult
+    source_block_ids: dict[int, str]
+
+
+@dataclass(frozen=True)
+class _IngestResult:
+    documents: tuple[_PreparedDocument, ...]
+    manifest_documents: list[dict[str, Any]]
+    total_input_bytes: int
+
+
 def run_compare(
     documents: Sequence[InputDocument],
     output_dir: Path,
-    config: CompareConfig,
     *,
     case_id: str,
+    comparison_id: str,
+    limits: RunLimits,
+    algorithm: AlgorithmConfig,
 ) -> RunSummary:
-    """Run the structure-aware candidate and atomically publish its result."""
+    """Run exactly one explicitly selected algorithm and publish schema v4."""
 
     try:
-        config.validate()
+        algorithm.validate()
+        limits.validate()
     except ValueError as exc:
         raise InvalidInputError(str(exc)) from exc
-    if _CASE_ID_RE.fullmatch(case_id) is None:
+    if _SAFE_ID_RE.fullmatch(case_id) is None:
         raise InvalidInputError("case_id is invalid")
-    paths = _prepare_paths(output_dir)
-    telemetry = Telemetry(case_id=case_id, config=config)
+    if _SAFE_ID_RE.fullmatch(comparison_id) is None:
+        raise InvalidInputError("comparison_id is invalid")
+    if algorithm.algorithm_id not in _ALGORITHMS:
+        raise InvalidInputError("algorithm_id is invalid")
+
+    config = algorithm
+    paths = _prepare_paths(output_dir, config.algorithm_id)
+    telemetry = Telemetry(
+        case_id=case_id,
+        comparison_id=comparison_id,
+        algorithm_config=config,
+        run_limits=limits,
+    )
     staging: Path | None = None
     temporary_run: Path | None = None
     storage: ResultStorage | None = None
     spool: EdgeSpool | None = None
     document_manifest: list[dict[str, Any]] = []
-    cache_info = {
-        "hits": 0,
-        "misses": 0,
-        "max_size": config.token_hash_cache_size,
-        "current_size": 0,
-    }
+    cache_info: dict[str, int] = {}
     try:
         staging = Path(
             tempfile.mkdtemp(
@@ -104,122 +152,81 @@ def run_compare(
         )
         result_path = staging / "result.sqlite3"
         storage = ResultStorage(result_path)
+
         telemetry.enter("ingesting")
-        (
-            canonical_occurrences,
-            canonical_texts,
-            canonical_documents,
-            canonical_hashes,
-            document_manifest,
-            total_input_bytes,
-        ) = _ingest_documents(documents, config, storage, telemetry, paths)
-        storage.commit()
-
-        telemetry.enter("exact_matching")
-        exact_groups = build_exact_groups(canonical_occurrences)
-        exact_string_ids: set[int] = set()
-        for index, group in enumerate(exact_groups, start=1):
-            group_id = f"exact-{index:06d}"
-            storage.insert_exact_group(
-                group_id,
-                group.canonical_string_id,
-                group.occurrence_ids,
-            )
-            exact_string_ids.add(group.canonical_string_id)
-        telemetry.set_count("exact_groups", len(exact_groups))
-        storage.commit()
-
-        telemetry.enter("fingerprinting")
-        cache = TokenHashCache(config.token_hash_cache_size)
-        records: list[CanonicalRecord] = []
-        for string_id in sorted(canonical_texts):
-            if string_id in exact_string_ids:
-                continue
-            text = canonical_texts[string_id]
-            if len(text) < config.min_match_chars:
-                raise ResultInvariantError(
-                    "short canonical text reached fingerprinting"
-                )
-            document_ids = canonical_documents[string_id]
-            if len(document_ids) != 1:
-                raise ResultInvariantError(
-                    "non-exact canonical text spans multiple documents"
-                )
-            fingerprint = compute_simhash(text, cache)
-            storage.insert_fingerprint(string_id, fingerprint)
-            records.append(
-                CanonicalRecord(
-                    string_id=string_id,
-                    text=text,
-                    document_id=next(iter(document_ids)),
-                    fingerprint=fingerprint,
-                )
-            )
-            telemetry.check_deadline()
-        cache_info = cache.info()
-        telemetry.set_count("fingerprints", len(records))
-        storage.commit()
-
-        telemetry.enter("candidate_search")
-        spool = EdgeSpool(
-            temporary_run / "edge_spool.sqlite3",
-            max_bytes=config.max_edge_spool_bytes,
-            batch_size=EDGE_BATCH_SIZE,
-            check_deadline=telemetry.check_deadline,
+        ingest = _ingest_documents(
+            documents, config, limits, storage, telemetry, paths
         )
-        candidate_stats = find_verified_edges(
-            records,
-            hamming_threshold=config.hamming_threshold,
-            max_candidate_pairs=config.max_candidate_pairs,
-            max_verified_edges=config.max_verified_edges,
-            on_edge=spool.add,
-            check_deadline=telemetry.check_deadline,
-        )
-        spool.flush()
-        telemetry.set_count("candidate_pairs", candidate_stats.candidate_pairs)
-        telemetry.set_count("verified_pairs", candidate_stats.verified_pairs)
-        telemetry.set_count("verified_edges", candidate_stats.verified_edges)
-        telemetry.set_size("edge_spool_peak_bytes", spool.peak_bytes)
-
-        telemetry.enter("grouping")
-        priorities = {
-            record.string_id: (
-                -len(record.text),
-                canonical_hashes[record.string_id],
-                record.string_id,
-            )
-            for record in records
-        }
-        groups = build_star_groups(spool, priorities)
-        permanent_edges = 0
-        for index, group in enumerate(groups, start=1):
-            edges = representative_edges(spool, group)
-            storage.insert_similar_group(
-                group_id=f"similar-{index:06d}",
-                representative_string_id=group.representative_string_id,
-                member_string_ids=group.member_string_ids,
-                evidence_edges=edges,
-                threshold=config.hamming_threshold,
-            )
-            permanent_edges += len(edges)
-        telemetry.set_count("similar_groups", len(groups))
-        telemetry.set_count("permanent_evidence_edges", permanent_edges)
+        document_manifest = ingest.manifest_documents
         storage.commit()
-        spool.close()
-        spool = None
+
+        telemetry.enter("matching")
+        if isinstance(config, StructuredSimHashConfig):
+            spool, cache_info = _run_structured_simhash(
+                ingest.documents,
+                config,
+                limits,
+                storage,
+                telemetry,
+                temporary_run,
+            )
+        elif isinstance(config, LocalReuseConfig):
+            spool = _run_local_reuse(
+                ingest.documents,
+                config,
+                limits,
+                storage,
+                telemetry,
+                temporary_run,
+            )
+        else:
+            raise InvalidInputError("unsupported algorithm configuration")
+        pruned_items = storage.prune_ungrouped_items()
+        telemetry.set_count("pruned_ungrouped_items", pruned_items)
+        telemetry.set_count(
+            "match_items",
+            int(storage.connection.execute("SELECT COUNT(*) FROM match_items").fetchone()[0]),
+        )
+        telemetry.set_count(
+            "occurrences",
+            int(storage.connection.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]),
+        )
+        storage.commit()
+
+        # Each algorithm enters the common grouping stage immediately before its
+        # metric-owned star partition. Pruning and persistence finish that stage.
+        telemetry.check_deadline()
+        storage.commit()
+        if spool is not None:
+            telemetry.set_size("edge_spool_peak_bytes", spool.peak_bytes)
+            spool.close()
+            spool = None
         shutil.rmtree(temporary_run)
 
         telemetry.enter("validating")
-        storage.validate()
-        storage.checkpoint_and_close()
+        storage.validate_common()
+        if isinstance(config, StructuredSimHashConfig):
+            validate_structured_simhash(
+                storage.connection,
+                expected_threshold=config.hamming_threshold,
+            )
+        else:
+            validate_local_reuse(
+                storage.connection,
+                expected_threshold=config.max_edit_ratio,
+            )
+        storage.compact_and_close()
         storage = None
-        result_bytes = result_path.stat().st_size
-        result_budget = _result_byte_budget(total_input_bytes, config.max_result_bytes)
-        telemetry.set_size("result_bytes", result_bytes)
-        telemetry.set_size("result_budget_bytes", result_budget)
-        if result_bytes > result_budget:
-            raise BudgetExceededError("result byte budget exceeded")
 
+        result_bytes = result_path.stat().st_size
+        result_budget = _result_byte_budget(
+            ingest.total_input_bytes, limits.max_result_bytes
+        )
+        telemetry.set_size("result_bytes", result_bytes)
+        if result_budget is not None:
+            telemetry.set_size("result_budget_bytes", result_budget)
+            if result_bytes > result_budget:
+                raise BudgetExceededError("result byte budget exceeded")
         page_bytes, default_bytes = _measure_views(result_path)
         telemetry.set_size("max_page_view_bytes", page_bytes)
         telemetry.set_size("default_view_bytes", default_bytes)
@@ -230,17 +237,7 @@ def run_compare(
         _check_peak_memory()
 
         telemetry.finish()
-        algorithms = {
-            "implementation_sha256": _implementation_sha256(paths.repository_root),
-            "text_parser": TEXT_PARSER_VERSION,
-            "normalizer": NORMALIZER_VERSION,
-            "simhash": SIMHASH_VERSION,
-            "mih": MIH_VERSION,
-            "grouping": GROUPING_VERSION,
-            "result_schema": SCHEMA_VERSION,
-            "view_preview_chars": VIEW_PREVIEW_CHARS,
-            "edge_batch_size": EDGE_BATCH_SIZE,
-        }
+        algorithms = _algorithm_manifest(config, paths.repository_root)
         manifest = telemetry.manifest(
             repository_root=paths.repository_root,
             documents=document_manifest,
@@ -252,13 +249,16 @@ def run_compare(
         _write_json(
             staging / "summary.json",
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "case_id": case_id,
+                "comparison_id": comparison_id,
+                "algorithm_id": config.algorithm_id,
                 "status": "completed",
                 "document_count": len(document_manifest),
-                "input_size_bucket": _size_bucket(total_input_bytes),
+                "input_size_bucket": _size_bucket(ingest.total_input_bytes),
                 "counts": telemetry.counts,
                 "stage_seconds": telemetry.stage_seconds,
+                "component_seconds": telemetry.component_seconds,
                 "elapsed_seconds": telemetry.elapsed(),
                 "peak_rss_bytes": manifest["peak_rss_bytes"],
                 "sizes": telemetry.sizes,
@@ -274,6 +274,7 @@ def run_compare(
             counts=dict(telemetry.counts),
         )
     except BaseException as exc:
+        failure_diagnostics = telemetry.failure_snapshot()
         if spool is not None:
             spool.close()
         if storage is not None:
@@ -282,167 +283,391 @@ def run_compare(
             shutil.rmtree(temporary_run)
         if staging is not None and staging.exists():
             shutil.rmtree(staging)
-        if not isinstance(exc, Exception):
-            _publish_failure(
-                paths.output_dir,
-                case_id,
-                telemetry.stage,
-                CompareError("run interrupted"),
-            )
-            raise
         public_error = (
             exc
             if isinstance(exc, CompareError)
             else CompareError("algorithm or storage error")
         )
-        _publish_failure(paths.output_dir, case_id, telemetry.stage, public_error)
+        _publish_failure(
+            paths.output_dir,
+            case_id,
+            comparison_id,
+            config.algorithm_id,
+            telemetry.stage,
+            public_error,
+            failure_diagnostics,
+        )
+        if not isinstance(exc, Exception):
+            raise
         if public_error is exc:
             raise
         raise public_error from exc
 
 
+def _run_structured_simhash(
+    documents: Sequence[_PreparedDocument],
+    config: StructuredSimHashConfig,
+    limits: RunLimits,
+    storage: ResultStorage,
+    telemetry: Telemetry,
+    temporary_run: Path,
+) -> tuple[EdgeSpool, dict[str, int]]:
+    occurrences: dict[int, list[tuple[int, str]]] = defaultdict(list)
+    texts: dict[int, str] = {}
+    document_ids: dict[int, set[str]] = defaultdict(set)
+    hashes: dict[int, str] = {}
+    for document in documents:
+        for unit in document.parsed.match_units:
+            item_id = storage.insert_match_item(
+                item_kind="structured_unit",
+                display_text=unit.display_text,
+                canonical_text=unit.canonical_text,
+            )
+            source_block_id = document.source_block_ids[unit.source_block_index]
+            occurrence_id = storage.insert_item_occurrence(
+                item_id=item_id,
+                document_id=document.document_id,
+                occurrence_index=unit.block_index,
+                block_id=f"{document.document_id}-m{unit.block_index:05d}",
+                block_index=unit.block_index,
+                source_block_id=source_block_id,
+                source_unit_index=unit.source_unit_index,
+                unit_kind=unit.unit_kind,
+                source_spans=[(source_block_id, span) for span in unit.source_spans],
+            )
+            occurrences[item_id].append((occurrence_id, document.document_id))
+            texts[item_id] = unit.canonical_text
+            document_ids[item_id].add(document.document_id)
+            hashes[item_id] = _text_hash(unit.canonical_text)
+
+    exact_groups = build_exact_groups(occurrences)
+    exact_item_ids: set[int] = set()
+    for index, group in enumerate(exact_groups, start=1):
+        item_id = group.canonical_string_id
+        storage.insert_group(
+            group_id=f"exact-{index:06d}",
+            category="exact",
+            representative_item_id=item_id,
+            member_item_ids=(item_id,),
+        )
+        exact_item_ids.add(item_id)
+    telemetry.set_count("exact_groups", len(exact_groups))
+
+    cache = TokenHashCache(config.token_hash_cache_size)
+    records: list[CanonicalRecord] = []
+    for item_id in sorted(texts):
+        if item_id in exact_item_ids:
+            continue
+        if len(document_ids[item_id]) != 1:
+            raise ResultInvariantError("non-exact item spans multiple documents")
+        records.append(
+            CanonicalRecord(
+                string_id=item_id,
+                text=texts[item_id],
+                document_id=next(iter(document_ids[item_id])),
+                fingerprint=compute_simhash(texts[item_id], cache),
+            )
+        )
+        telemetry.check_deadline()
+    telemetry.set_count("fingerprints", len(records))
+
+    spool = EdgeSpool(
+        temporary_run / "edge_spool.sqlite3",
+        max_bytes=limits.max_edge_spool_bytes,
+        batch_size=EDGE_BATCH_SIZE,
+        check_deadline=telemetry.check_deadline,
+    )
+    candidate_stats = find_verified_edges(
+        records,
+        hamming_threshold=config.hamming_threshold,
+        max_candidate_pairs=config.max_candidate_pairs,
+        max_verified_edges=config.max_verified_edges,
+        on_edge=spool.add,
+        check_deadline=telemetry.check_deadline,
+    )
+    spool.flush()
+    telemetry.set_count("candidate_pairs", candidate_stats.candidate_pairs)
+    telemetry.set_count("verified_pairs", candidate_stats.verified_pairs)
+    telemetry.set_count("verified_edges", candidate_stats.verified_edges)
+    telemetry.enter("grouping")
+    priorities = {
+        record.string_id: (-len(record.text), hashes[record.string_id], record.string_id)
+        for record in records
+    }
+    groups = build_star_groups(spool, priorities)
+    permanent_edges = 0
+    for index, group in enumerate(groups, start=1):
+        edges = representative_edges(spool, group)
+        records_for_group = tuple(
+            EvidenceRecord(
+                left_item_id=edge.left_string_id,
+                right_item_id=edge.right_string_id,
+                verifier="simhash-v1",
+                primary_metric="simhash_hamming",
+                primary_value=float(edge.distance),
+                threshold=float(config.hamming_threshold),
+                score_direction="lower",
+            )
+            for edge in edges
+        )
+        storage.insert_group(
+            group_id=f"similar-{index:06d}",
+            category="similar",
+            representative_item_id=group.representative_string_id,
+            member_item_ids=group.member_string_ids,
+            evidence=records_for_group,
+        )
+        permanent_edges += len(edges)
+    telemetry.set_count("similar_groups", len(groups))
+    telemetry.set_count("permanent_evidence_edges", permanent_edges)
+    return spool, cache.info()
+
+
+def _run_local_reuse(
+    documents: Sequence[_PreparedDocument],
+    config: LocalReuseConfig,
+    limits: RunLimits,
+    storage: ResultStorage,
+    telemetry: Telemetry,
+    temporary_run: Path,
+) -> EdgeSpool:
+    streams: list[LocalStream] = []
+    block_indexes: dict[str, int] = {}
+    stream_chars = 0
+    with telemetry.component("stream_building"):
+        for document in documents:
+            for index, source_block_id in document.source_block_ids.items():
+                block_indexes[source_block_id] = index
+            document_streams = build_local_streams(
+                document.document_id,
+                document.source,
+                document.parsed,
+                document.source_block_ids,
+                stream_scope=config.stream_scope,
+                check_deadline=telemetry.check_deadline,
+            )
+            streams.extend(document_streams)
+            stream_chars += sum(len(stream.text) for stream in document_streams)
+            telemetry.set_count("local_streams", len(streams))
+            telemetry.set_count("stream_chars", stream_chars)
+            telemetry.check_deadline()
+    regions, stats = find_reuse_regions(
+        streams,
+        config,
+        check_deadline=telemetry.check_deadline,
+        report_progress=telemetry.set_count,
+        component_timer=telemetry.component,
+    )
+    for name, value in stats.__dict__.items():
+        telemetry.set_count(name, int(value))
+
+    item_texts: dict[int, str] = {}
+    item_documents: dict[int, set[str]] = defaultdict(set)
+    item_origins: dict[int, set[tuple[str, int]]] = defaultdict(set)
+    occurrence_keys: set[tuple[int, str, str, int, int]] = set()
+    occurrence_indexes: dict[str, int] = defaultdict(int)
+    evidence_by_pair: dict[tuple[int, int], EvidenceRecord] = {}
+    for region in regions:
+        left_stream = streams[region.left_stream]
+        right_stream = streams[region.right_stream]
+        left_item = storage.insert_match_item(
+            item_kind="aligned_region",
+            display_text=region.left_text,
+            canonical_text=region.left_text,
+        )
+        right_item = storage.insert_match_item(
+            item_kind="aligned_region",
+            display_text=region.right_text,
+            canonical_text=region.right_text,
+        )
+        item_texts[left_item] = region.left_text
+        item_texts[right_item] = region.right_text
+        for item_id, stream, start, end in (
+            (left_item, left_stream, region.left_start, region.left_end),
+            (right_item, right_stream, region.right_start, region.right_end),
+        ):
+            key = (item_id, stream.document_id, stream.stream_id, start, end)
+            if key in occurrence_keys:
+                continue
+            occurrence_keys.add(key)
+            spans = stream.source_spans(start, end)
+            first_block_id = spans[0][0]
+            occurrence_index = occurrence_indexes[stream.document_id]
+            occurrence_indexes[stream.document_id] += 1
+            storage.insert_item_occurrence(
+                item_id=item_id,
+                document_id=stream.document_id,
+                occurrence_index=occurrence_index,
+                unit_kind="aligned_region",
+                source_spans=spans,
+                block_index=block_indexes[first_block_id],
+                source_block_id=first_block_id,
+            )
+            item_documents[item_id].add(stream.document_id)
+            item_origins[item_id].add((stream.document_id, spans[0][1].start))
+
+        if left_item == right_item:
+            continue
+        pair = tuple(sorted((left_item, right_item)))
+        ops = region.ops if pair[0] == left_item else reverse_alignment_ops(region.ops)
+        record = alignment_record(
+            left_item_id=pair[0],
+            right_item_id=pair[1],
+            edit_ratio=region.edit_ratio,
+            threshold=config.max_edit_ratio,
+            edit_count=region.edit_count,
+            aligned_chars=max(len(region.left_text), len(region.right_text)),
+            ops=ops,
+        )
+        previous = evidence_by_pair.get(pair)
+        if previous is None or (
+            record.primary_value,
+            -max(len(region.left_text), len(region.right_text)),
+        ) < (
+            previous.primary_value,
+            -int(dict(previous.metrics).get("aligned_chars", 0)),
+        ):
+            evidence_by_pair[pair] = record
+
+    exact_items = {
+        item_id for item_id, values in item_documents.items() if len(values) >= 2
+    }
+    telemetry.enter("grouping")
+    for index, item_id in enumerate(sorted(exact_items), start=1):
+        storage.insert_group(
+            group_id=f"exact-{index:06d}",
+            category="exact",
+            representative_item_id=item_id,
+            member_item_ids=(item_id,),
+        )
+
+    eligible_evidence = {
+        pair: record
+        for pair, record in evidence_by_pair.items()
+        if pair[0] not in exact_items and pair[1] not in exact_items
+    }
+    spool = EdgeSpool(
+        temporary_run / "edge_spool.sqlite3",
+        max_bytes=limits.max_edge_spool_bytes,
+        batch_size=EDGE_BATCH_SIZE,
+        check_deadline=telemetry.check_deadline,
+    )
+    for pair, record in sorted(eligible_evidence.items()):
+        edit_count = int(dict(record.metrics)["edit_count"])
+        spool.add(EvidenceEdge(pair[0], pair[1], edit_count))
+    spool.flush()
+    priorities = {
+        item_id: (
+            -len(text),
+            _text_hash(text),
+            *min(item_origins[item_id]),
+            item_id,
+        )
+        for item_id, text in item_texts.items()
+        if item_id not in exact_items
+    }
+    groups = build_star_groups(spool, priorities)
+    permanent_edges = 0
+    for index, group in enumerate(groups, start=1):
+        records = []
+        for edge in representative_edges(spool, group):
+            records.append(eligible_evidence[(edge.left_string_id, edge.right_string_id)])
+        storage.insert_group(
+            group_id=f"similar-{index:06d}",
+            category="similar",
+            representative_item_id=group.representative_string_id,
+            member_item_ids=group.member_string_ids,
+            evidence=records,
+        )
+        permanent_edges += len(records)
+    telemetry.set_count("exact_groups", len(exact_items))
+    telemetry.set_count("similar_groups", len(groups))
+    telemetry.set_count("verified_edges", len(eligible_evidence))
+    telemetry.set_count("permanent_evidence_edges", permanent_edges)
+    return spool
+
+
 def _ingest_documents(
     documents: Sequence[InputDocument],
-    config: CompareConfig,
+    config: AlgorithmConfig,
+    limits: RunLimits,
     storage: ResultStorage,
     telemetry: Telemetry,
     paths: _PreparedPaths,
-) -> tuple[
-    dict[int, list[tuple[int, str]]],
-    dict[int, str],
-    dict[int, set[str]],
-    dict[int, str],
-    list[dict[str, Any]],
-    int,
-]:
-    if not 2 <= len(documents) <= config.max_documents:
+) -> _IngestResult:
+    if not 2 <= len(documents) <= limits.max_documents:
         raise UnsupportedStudyScaleError("document count is outside the study envelope")
     ordered = sorted(documents, key=lambda document: document.document_id)
     document_ids = [document.document_id for document in ordered]
     if len(set(document_ids)) != len(document_ids):
         raise InvalidInputError("document_id values must be unique")
-    if any(
-        _DOCUMENT_ID_RE.fullmatch(document_id) is None for document_id in document_ids
-    ):
+    if any(_DOCUMENT_ID_RE.fullmatch(value) is None for value in document_ids):
         raise InvalidInputError("document_id is invalid")
 
-    canonical_occurrences: dict[int, list[tuple[int, str]]] = defaultdict(list)
-    canonical_texts: dict[int, str] = {}
-    canonical_documents: dict[int, set[str]] = defaultdict(set)
-    canonical_hashes: dict[int, str] = {}
+    prepared: list[_PreparedDocument] = []
     manifest_documents: list[dict[str, Any]] = []
-    total_bytes = 0
-    total_codepoints = 0
-    total_blocks = 0
-    total_source_blocks = 0
-    total_short_prose_blocks = 0
-    total_short_table_rows = 0
-    total_layout_noise_blocks = 0
-    total_non_content_blocks = 0
-    total_table_parse_failed_blocks = 0
-    total_html_table_blocks = 0
-    total_html_table_recovered_blocks = 0
-    total_pipe_table_blocks = 0
-    total_implicitly_closed_table_rows = 0
-    total_skipped_empty_table_rows = 0
-    total_unrecoverable_table_rows = 0
-
+    totals: dict[str, int] = defaultdict(int)
+    parse_minimum = config.min_match_chars if isinstance(config, StructuredSimHashConfig) else 1
     for ordinal, document in enumerate(ordered):
         input_path = _validate_input_path(document.path, paths.output_dir)
         try:
             raw = input_path.read_bytes()
-        except OSError as exc:
-            raise InvalidInputError(
-                f"cannot read input {document.document_id}"
-            ) from exc
-        try:
             source = raw.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise InvalidInputError(
-                f"input {document.document_id} is not valid UTF-8"
-            ) from exc
-        total_bytes += len(raw)
-        total_codepoints += len(source)
+            raise InvalidInputError(f"input {document.document_id} is not valid UTF-8") from exc
+        except OSError as exc:
+            raise InvalidInputError(f"cannot read input {document.document_id}") from exc
+        totals["input_bytes"] += len(raw)
+        totals["input_codepoints"] += len(source)
         if (
-            total_bytes > config.max_input_bytes
-            or total_codepoints > config.max_input_codepoints
+            totals["input_bytes"] > limits.max_input_bytes
+            or totals["input_codepoints"] > limits.max_input_codepoints
         ):
             raise UnsupportedStudyScaleError("input size exceeds the study envelope")
-
-        document_hash = hashlib.sha256(raw).hexdigest()
-        parsed = parse_structured_blocks(
-            source,
-            min_match_chars=config.min_match_chars,
-        )
-        if parsed.max_source_block_codepoints > config.max_source_block_codepoints:
+        parsed = parse_structured_blocks(source, min_match_chars=parse_minimum)
+        if parsed.max_source_block_codepoints > limits.max_source_block_codepoints:
             raise UnsupportedStudyScaleError("source block exceeds the study envelope")
-        total_source_blocks += len(parsed.source_blocks)
-        total_blocks += len(parsed.match_units)
-        total_short_prose_blocks += parsed.short_prose_blocks
-        total_short_table_rows += parsed.short_table_rows
-        total_layout_noise_blocks += parsed.layout_noise_blocks
-        total_non_content_blocks += parsed.non_content_blocks
-        total_table_parse_failed_blocks += parsed.table_parse_failed_blocks
-        total_html_table_blocks += parsed.html_table_blocks
-        total_html_table_recovered_blocks += parsed.html_table_recovered_blocks
-        total_pipe_table_blocks += parsed.pipe_table_blocks
-        total_implicitly_closed_table_rows += parsed.implicitly_closed_table_rows
-        total_skipped_empty_table_rows += parsed.skipped_empty_table_rows
-        total_unrecoverable_table_rows += parsed.unrecoverable_table_rows
-        if total_blocks > config.max_blocks or total_source_blocks > config.max_blocks:
+        totals["blocks"] += len(parsed.match_units)
+        totals["source_blocks"] += len(parsed.source_blocks)
+        if totals["blocks"] > limits.max_blocks or totals["source_blocks"] > limits.max_blocks:
             raise UnsupportedStudyScaleError("block count exceeds the study envelope")
 
+        document_hash = hashlib.sha256(raw).hexdigest()
         storage.insert_document(
-            document.document_id,
-            ordinal,
-            document_hash,
-            len(raw),
-            len(source),
+            document.document_id, ordinal, document_hash, len(raw), len(source)
         )
         source_block_ids: dict[int, str] = {}
-        for source_block in parsed.source_blocks:
-            raw_markdown_hash = _text_hash(source_block.raw_markdown)
-            raw_markdown_id = storage.intern_string(
-                source_block.raw_markdown, raw_markdown_hash
-            )
-            source_block_id = (
-                f"{document.document_id}-s{source_block.source_block_index:05d}"
-            )
+        for block in parsed.source_blocks:
+            raw_id = storage.intern_string(block.raw_markdown)
+            source_block_id = f"{document.document_id}-s{block.source_block_index:05d}"
             storage.insert_source_block(
                 source_block_id=source_block_id,
                 document_id=document.document_id,
-                source_block_index=source_block.source_block_index,
-                block_kind=source_block.block_kind,
-                raw_markdown_string_id=raw_markdown_id,
-                source_start=source_block.source_span.start,
-                source_end=source_block.source_span.end,
+                source_block_index=block.source_block_index,
+                block_kind=block.block_kind,
+                raw_markdown_string_id=raw_id,
+                source_start=block.source_span.start,
+                source_end=block.source_span.end,
             )
-            source_block_ids[source_block.source_block_index] = source_block_id
-
-        for unit in parsed.match_units:
-            display_hash = _text_hash(unit.display_text)
-            canonical_hash = _text_hash(unit.canonical_text)
-            display_id = storage.intern_string(unit.display_text, display_hash)
-            canonical_id = storage.intern_string(unit.canonical_text, canonical_hash)
-            block_id = f"{document.document_id}-m{unit.block_index:05d}"
-            occurrence_id = storage.insert_occurrence(
-                block_id=block_id,
-                document_id=document.document_id,
-                block_index=unit.block_index,
-                source_block_id=source_block_ids[unit.source_block_index],
-                source_unit_index=unit.source_unit_index,
-                unit_kind=unit.unit_kind,
-                display_string_id=display_id,
-                canonical_string_id=canonical_id,
-                source_spans=unit.source_spans,
-            )
-            canonical_occurrences[canonical_id].append(
-                (occurrence_id, document.document_id)
-            )
-            canonical_texts[canonical_id] = unit.canonical_text
-            canonical_documents[canonical_id].add(document.document_id)
-            canonical_hashes[canonical_id] = canonical_hash
-
+            source_block_ids[block.source_block_index] = source_block_id
+        prepared.append(
+            _PreparedDocument(document.document_id, source, parsed, source_block_ids)
+        )
+        diagnostics = {
+            "short_prose_blocks": parsed.short_prose_blocks,
+            "short_table_rows": parsed.short_table_rows,
+            "layout_noise_blocks": parsed.layout_noise_blocks,
+            "non_content_blocks": parsed.non_content_blocks,
+            "table_parse_failed_blocks": parsed.table_parse_failed_blocks,
+            "html_table_blocks": parsed.html_table_blocks,
+            "html_table_recovered_blocks": parsed.html_table_recovered_blocks,
+            "pipe_table_blocks": parsed.pipe_table_blocks,
+            "implicitly_closed_table_rows": parsed.implicitly_closed_table_rows,
+            "skipped_empty_table_rows": parsed.skipped_empty_table_rows,
+            "unrecoverable_table_rows": parsed.unrecoverable_table_rows,
+        }
+        for name, value in diagnostics.items():
+            totals[name] += value
         manifest_documents.append(
             {
                 "document_id": document.document_id,
@@ -451,86 +676,85 @@ def _ingest_documents(
                 "codepoint_count": len(source),
                 "block_count": len(parsed.match_units),
                 "source_block_count": len(parsed.source_blocks),
-                "short_prose_blocks": parsed.short_prose_blocks,
-                "short_table_rows": parsed.short_table_rows,
-                "layout_noise_blocks": parsed.layout_noise_blocks,
-                "non_content_blocks": parsed.non_content_blocks,
-                "table_parse_failed_blocks": parsed.table_parse_failed_blocks,
-                "html_table_blocks": parsed.html_table_blocks,
-                "html_table_recovered_blocks": parsed.html_table_recovered_blocks,
-                "pipe_table_blocks": parsed.pipe_table_blocks,
-                "implicitly_closed_table_rows": parsed.implicitly_closed_table_rows,
-                "skipped_empty_table_rows": parsed.skipped_empty_table_rows,
-                "unrecoverable_table_rows": parsed.unrecoverable_table_rows,
+                **diagnostics,
             }
         )
         telemetry.check_deadline()
-
-    telemetry.set_count("documents", len(ordered))
-    telemetry.set_count("blocks", total_blocks)
-    telemetry.set_count("source_blocks", total_source_blocks)
-    telemetry.set_count("short_prose_blocks", total_short_prose_blocks)
-    telemetry.set_count("short_table_rows", total_short_table_rows)
-    telemetry.set_count("layout_noise_blocks", total_layout_noise_blocks)
-    telemetry.set_count("non_content_blocks", total_non_content_blocks)
-    telemetry.set_count("table_parse_failed_blocks", total_table_parse_failed_blocks)
-    telemetry.set_count("html_table_blocks", total_html_table_blocks)
-    telemetry.set_count(
-        "html_table_recovered_blocks", total_html_table_recovered_blocks
-    )
-    telemetry.set_count("pipe_table_blocks", total_pipe_table_blocks)
-    telemetry.set_count(
-        "implicitly_closed_table_rows", total_implicitly_closed_table_rows
-    )
-    telemetry.set_count("skipped_empty_table_rows", total_skipped_empty_table_rows)
-    telemetry.set_count("unrecoverable_table_rows", total_unrecoverable_table_rows)
-    telemetry.set_count("canonical_texts", len(canonical_texts))
-    telemetry.set_size("input_bytes", total_bytes)
-    telemetry.set_size("input_codepoints", total_codepoints)
-    return (
-        canonical_occurrences,
-        canonical_texts,
-        canonical_documents,
-        canonical_hashes,
-        manifest_documents,
-        total_bytes,
-    )
+    telemetry.set_count("documents", len(prepared))
+    for name, value in totals.items():
+        if name.startswith("input_"):
+            telemetry.set_size(name, value)
+        else:
+            telemetry.set_count(name, value)
+    return _IngestResult(tuple(prepared), manifest_documents, totals["input_bytes"])
 
 
-def _prepare_paths(output_dir: Path) -> _PreparedPaths:
+def _algorithm_manifest(
+    config: AlgorithmConfig, repository_root: Path
+) -> dict[str, Any]:
+    components: dict[str, str] = {"normalizer": NORMALIZER_VERSION}
+    if isinstance(config, StructuredSimHashConfig):
+        version = STRUCTURED_SIMHASH_VERSION
+        components.update(
+            {
+                "text_stream": TEXT_PARSER_VERSION,
+                "fingerprint": SIMHASH_VERSION,
+                "candidate": MIH_VERSION,
+                "grouping": GROUPING_VERSION,
+            }
+        )
+    else:
+        version = LOCAL_REUSE_VERSION
+        components.update(
+            {
+                "text_stream": LOCAL_TEXT_STREAM_VERSION,
+                "fingerprint": WINNOWING_VERSION,
+                "verifier": ALIGNMENT_VERSION,
+                "grouping": LOCAL_GROUPING_VERSION,
+            }
+        )
+    return {
+        "id": config.algorithm_id,
+        "version": version,
+        "components": components,
+        "implementation_sha256": _implementation_sha256(repository_root),
+        "result_schema": SCHEMA_VERSION,
+        "view_preview_chars": VIEW_PREVIEW_CHARS,
+        "edge_batch_size": EDGE_BATCH_SIZE,
+    }
+
+
+def _prepare_paths(output_dir: Path, algorithm_id: str) -> _PreparedPaths:
     repository_root = _repository_root().resolve()
     experiments_root = repository_root / "experiments"
     results_root = experiments_root / "results"
     temporary_root = experiments_root / "tmp"
     if ".." in output_dir.parts:
         raise InvalidInputError("output path must not contain parent traversal")
-    absolute_output = (
-        output_dir if output_dir.is_absolute() else repository_root / output_dir
-    )
+    absolute_output = output_dir if output_dir.is_absolute() else repository_root / output_dir
     if absolute_output.exists() or absolute_output.is_symlink():
         raise InvalidInputError("output already exists")
-
     if experiments_root.is_symlink():
         raise InvalidInputError("experiment root must not be a symlink")
     try:
         experiments_root.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise InvalidInputError("cannot prepare experiment root") from exc
-    if not experiments_root.is_dir():
-        raise InvalidInputError("experiment root is not a directory")
-    if results_root.is_symlink() or temporary_root.is_symlink():
-        raise InvalidInputError("experiment roots must not be symlinks")
-    try:
         results_root.mkdir(parents=True, exist_ok=True)
         temporary_root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise InvalidInputError("cannot prepare experiment roots") from exc
-    if not results_root.is_dir() or not temporary_root.is_dir():
-        raise InvalidInputError("experiment root is not a directory")
-
+    if results_root.is_symlink() or temporary_root.is_symlink():
+        raise InvalidInputError("experiment roots must not be symlinks")
     resolved_output = absolute_output.resolve(strict=False)
-    if not resolved_output.is_relative_to(results_root.resolve()):
-        raise InvalidInputError("output must be inside experiments/results")
+    try:
+        relative = resolved_output.relative_to(results_root.resolve())
+    except ValueError as exc:
+        raise InvalidInputError("output must be inside experiments/results") from exc
+    if len(relative.parts) != 2 or relative.parts[0] != algorithm_id:
+        raise InvalidInputError(
+            "output must be one run below its selected algorithm directory"
+        )
+    if _SAFE_ID_RE.fullmatch(relative.parts[1]) is None:
+        raise InvalidInputError("output run name is invalid")
     _reject_symlink_components(results_root, absolute_output.parent)
     try:
         absolute_output.parent.mkdir(parents=True, exist_ok=True)
@@ -539,17 +763,12 @@ def _prepare_paths(output_dir: Path) -> _PreparedPaths:
     _reject_symlink_components(results_root, absolute_output.parent)
     if absolute_output.exists() or absolute_output.is_symlink():
         raise InvalidInputError("output already exists")
-    return _PreparedPaths(
-        repository_root=repository_root,
-        results_root=results_root,
-        temporary_root=temporary_root,
-        output_dir=absolute_output,
-    )
+    return _PreparedPaths(repository_root, results_root, temporary_root, absolute_output)
 
 
-def _result_byte_budget(input_bytes: int, absolute_limit: int) -> int:
-    """Apply the approved minimum, seven-times dynamic, and absolute limits."""
-
+def _result_byte_budget(input_bytes: int, absolute_limit: int | None) -> int | None:
+    if absolute_limit is None:
+        return None
     return min(absolute_limit, max(5 * 1024**2, 7 * input_bytes))
 
 
@@ -585,7 +804,13 @@ def _validate_created_directory(path: Path, results_root: Path) -> None:
 
 
 def _publish_failure(
-    output_dir: Path, case_id: str, stage: str, error: CompareError
+    output_dir: Path,
+    case_id: str,
+    comparison_id: str,
+    algorithm_id: str,
+    stage: str,
+    error: CompareError,
+    diagnostics: dict[str, Any],
 ) -> None:
     if output_dir.exists() or output_dir.is_symlink():
         return
@@ -596,12 +821,15 @@ def _publish_failure(
         _write_json(
             failure_staging / "failure.json",
             {
-                "schema_version": 1,
+                "schema_version": 3,
                 "case_id": case_id,
+                "comparison_id": comparison_id,
+                "algorithm_id": algorithm_id,
                 "status": "failed",
                 "stage": stage,
                 "error_type": type(error).__name__,
                 "message": str(error),
+                **diagnostics,
             },
         )
         if not output_dir.exists() and not output_dir.is_symlink():
@@ -615,8 +843,6 @@ def _publish_failure(
 
 
 def _atomic_publish_directory(source: Path, target: Path) -> None:
-    """Publish a directory atomically and reject every already-visible target."""
-
     renameat2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
     if renameat2 is None:
         raise ResultInvariantError("atomic no-replace publication is unavailable")
@@ -628,13 +854,7 @@ def _atomic_publish_directory(source: Path, target: Path) -> None:
         ctypes.c_uint,
     ]
     renameat2.restype = ctypes.c_int
-    result = renameat2(
-        -100,
-        os.fsencode(source),
-        -100,
-        os.fsencode(target),
-        1,
-    )
+    result = renameat2(-100, os.fsencode(source), -100, os.fsencode(target), 1)
     if result == 0:
         return
     error_number = ctypes.get_errno()
@@ -659,18 +879,14 @@ def _measure_views(result_path: Path) -> tuple[int, int]:
         for category in ("exact", "similar"):
             page_number = 1
             while True:
-                page = reader.fetch_group_page(
-                    category, page=page_number, page_size=100
-                )
-                encoded = _json_bytes(page)
-                maximum_page_bytes = max(maximum_page_bytes, len(encoded))
+                page = reader.fetch_group_page(category, page=page_number, page_size=100)
+                maximum_page_bytes = max(maximum_page_bytes, len(_json_bytes(page)))
                 if page_number <= 2:
                     pages[category].extend(page["items"])
                 if not page["has_more"]:
                     break
                 page_number += 1
-        default_bytes = len(_json_bytes({"categories": pages}))
-        return maximum_page_bytes, default_bytes
+        return maximum_page_bytes, len(_json_bytes({"categories": pages}))
     finally:
         reader.close()
 
@@ -690,9 +906,7 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _json_bytes(payload: Any) -> bytes:
-    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
-        "utf-8"
-    )
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 def _text_hash(text: str) -> str:
@@ -700,8 +914,6 @@ def _text_hash(text: str) -> str:
 
 
 def _implementation_sha256(repository_root: Path) -> str:
-    """Identify the exact local algorithm source even when the worktree is dirty."""
-
     files = [repository_root / "pyproject.toml"]
     files.extend(sorted((repository_root / "src" / "govdoc_compare").glob("*.py")))
     if not files[0].is_file() or len(files) == 1:
