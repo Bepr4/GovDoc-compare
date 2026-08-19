@@ -3,6 +3,7 @@
 from govdoc_compare.config import (
     AlgorithmConfig,
     CompareConfig,
+    HybridTableProseConfig,
     LocalReuseConfig,
     RunLimits,
     StructuredSimHashConfig,
@@ -14,6 +15,7 @@ __all__ = [
     "AlgorithmConfig",
     "CompareConfig",
     "InputDocument",
+    "HybridTableProseConfig",
     "LocalReuseConfig",
     "RunLimits",
     "RunSummary",

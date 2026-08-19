@@ -37,6 +37,24 @@ PIPELINE_COMPONENTS = (
     "seed_chaining",
     "alignment",
     "region_filtering",
+    "table_exact_matching",
+    "table_stream_building",
+    "table_fingerprinting",
+    "table_candidate_search",
+    "table_seed_pairing",
+    "table_seed_chaining",
+    "table_alignment",
+    "table_region_filtering",
+    "prose_exact_matching",
+    "prose_stream_building",
+    "prose_fingerprinting",
+    "prose_candidate_search",
+    "prose_seed_pairing",
+    "prose_seed_chaining",
+    "prose_alignment",
+    "prose_region_filtering",
+    "table_matching",
+    "prose_matching",
 )
 
 SAFE_FAILURE_COUNT_NAMES = frozenset(
@@ -94,6 +112,11 @@ SAFE_FAILURE_COUNT_NAMES = frozenset(
         "overlapping_regions",
     }
 )
+SAFE_FAILURE_COUNT_NAMES = SAFE_FAILURE_COUNT_NAMES | frozenset(
+    f"{prefix}_{name}"
+    for prefix in ("table", "prose")
+    for name in SAFE_FAILURE_COUNT_NAMES
+)
 
 SAFE_FAILURE_SIZE_NAMES = frozenset(
     {
@@ -105,6 +128,11 @@ SAFE_FAILURE_SIZE_NAMES = frozenset(
         "max_page_view_bytes",
         "default_view_bytes",
     }
+)
+SAFE_FAILURE_SIZE_NAMES = SAFE_FAILURE_SIZE_NAMES | frozenset(
+    f"{prefix}_{name}"
+    for prefix in ("table", "prose")
+    for name in SAFE_FAILURE_SIZE_NAMES
 )
 
 
@@ -149,6 +177,13 @@ class Telemetry:
 
     def set_size(self, name: str, value: int) -> None:
         self.sizes[name] = int(value)
+
+    def add_component_seconds(self, name: str, elapsed: float) -> None:
+        if name not in PIPELINE_COMPONENTS or elapsed < 0:
+            raise ResultInvariantError("invalid pipeline component duration")
+        if self._active_component is not None:
+            raise ResultInvariantError("cannot record a nested pipeline component")
+        self.component_seconds[name] = self.component_seconds.get(name, 0.0) + elapsed
 
     @contextmanager
     def component(self, name: str) -> Iterator[None]:

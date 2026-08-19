@@ -8,7 +8,12 @@ from pathlib import Path
 import sys
 from typing import Sequence
 
-from govdoc_compare.config import LocalReuseConfig, RunLimits, StructuredSimHashConfig
+from govdoc_compare.config import (
+    HybridTableProseConfig,
+    LocalReuseConfig,
+    RunLimits,
+    StructuredSimHashConfig,
+)
 from govdoc_compare.errors import (
     BudgetExceededError,
     CompareError,
@@ -29,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--algorithm",
         required=True,
-        choices=("structured-simhash", "local-reuse"),
+        choices=("structured-simhash", "local-reuse", "hybrid-table-prose"),
     )
     run_parser.add_argument("--comparison-id", required=True)
     run_parser.add_argument(
@@ -124,8 +129,7 @@ def _parse_input(value: str) -> InputDocument:
 
 
 def _algorithm_config(args: argparse.Namespace, parser: argparse.ArgumentParser):
-    local_names = (
-        "stream_scope",
+    local_numeric_names = (
         "kgram_chars",
         "window_hashes",
         "min_match_chars",
@@ -137,6 +141,7 @@ def _algorithm_config(args: argparse.Namespace, parser: argparse.ArgumentParser)
         "max_seed_pairs",
         "max_alignment_candidates",
     )
+    local_names = ("stream_scope", *local_numeric_names)
     if args.algorithm == "structured-simhash":
         supplied_local = [name for name in local_names if getattr(args, name) is not None]
         if supplied_local:
@@ -148,13 +153,32 @@ def _algorithm_config(args: argparse.Namespace, parser: argparse.ArgumentParser)
                 else StructuredSimHashConfig().hamming_threshold
             )
         )
-    if args.hamming_threshold is not None:
-        parser.error("--hamming-threshold cannot be used with local-reuse")
-    missing = [name for name in local_names if getattr(args, name) is None]
+    if args.algorithm == "local-reuse":
+        if args.hamming_threshold is not None:
+            parser.error("--hamming-threshold cannot be used with local-reuse")
+        missing = [name for name in local_names if getattr(args, name) is None]
+        if missing:
+            flags = ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+            parser.error(f"local-reuse requires explicit parameters: {flags}")
+        return LocalReuseConfig(**{name: getattr(args, name) for name in local_names})
+
+    if args.stream_scope is not None:
+        parser.error("--stream-scope cannot be used with hybrid-table-prose")
+    missing = [
+        name
+        for name in ("hamming_threshold", *local_numeric_names)
+        if getattr(args, name) is None
+    ]
     if missing:
         flags = ", ".join(f"--{name.replace('_', '-')}" for name in missing)
-        parser.error(f"local-reuse requires explicit parameters: {flags}")
-    return LocalReuseConfig(**{name: getattr(args, name) for name in local_names})
+        parser.error(f"hybrid-table-prose requires explicit parameters: {flags}")
+    return HybridTableProseConfig(
+        table=StructuredSimHashConfig(hamming_threshold=args.hamming_threshold),
+        prose=LocalReuseConfig(
+            stream_scope="prose",
+            **{name: getattr(args, name) for name in local_numeric_names},
+        ),
+    )
 
 
 def _print_error(error: CompareError) -> None:

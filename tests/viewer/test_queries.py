@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
 from govdoc_compare.viewer.queries import ViewerQueries, ViewerQueryError
@@ -87,3 +89,13 @@ def test_queries_reject_context_outside_bounds(tmp_path) -> None:
             reader.fetch_context("d0001", 99)
     finally:
         reader.close()
+
+
+def test_queries_reject_unknown_schema_v6(tmp_path) -> None:
+    database = tmp_path / "unknown.sqlite3"
+    connection = sqlite3.connect(database)
+    connection.execute("PRAGMA user_version = 6")
+    connection.close()
+
+    with pytest.raises(ViewerQueryError, match="unsupported result schema: 6"):
+        ViewerQueries(database)

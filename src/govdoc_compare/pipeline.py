@@ -1,4 +1,4 @@
-"""Approved two-algorithm research pipeline with atomic publication."""
+"""Approved comparison pipelines with atomic publication."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 from typing import Any
 
 from govdoc_compare.candidate import find_verified_edges
@@ -21,6 +22,7 @@ from govdoc_compare.config import (
     ALIGNMENT_VERSION,
     EDGE_BATCH_SIZE,
     GROUPING_VERSION,
+    HYBRID_TABLE_PROSE_VERSION,
     LOCAL_REUSE_VERSION,
     LOCAL_GROUPING_VERSION,
     LOCAL_TEXT_STREAM_VERSION,
@@ -31,6 +33,7 @@ from govdoc_compare.config import (
     TEXT_PARSER_VERSION,
     WINNOWING_VERSION,
     AlgorithmConfig,
+    HybridTableProseConfig,
     LocalReuseConfig,
     RunLimits,
     StructuredSimHashConfig,
@@ -57,6 +60,7 @@ from govdoc_compare.models import (
 )
 from govdoc_compare.simhash import TokenHashCache, compute_simhash
 from govdoc_compare.storage import (
+    HYBRID_SCHEMA_VERSION,
     VIEW_PREVIEW_CHARS,
     ResultReader,
     ResultStorage,
@@ -66,6 +70,7 @@ from govdoc_compare.storage import (
 from govdoc_compare.structured_text import parse_structured_blocks
 from govdoc_compare.telemetry import Telemetry
 from govdoc_compare.validation import (
+    validate_hybrid_table_prose,
     validate_local_reuse,
     validate_structured_simhash,
 )
@@ -73,7 +78,7 @@ from govdoc_compare.validation import (
 
 _DOCUMENT_ID_RE = re.compile(r"d[0-9]{4}")
 _SAFE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_ALGORITHMS = {"structured-simhash", "local-reuse"}
+_ALGORITHMS = {"structured-simhash", "local-reuse", "hybrid-table-prose"}
 _MAX_PEAK_RSS_BYTES = 4 * 1024**3
 _MAX_DEFAULT_VIEW_BYTES = 2 * 1024**2
 _MAX_PAGE_VIEW_BYTES = 1024**2
@@ -102,6 +107,27 @@ class _IngestResult:
     total_input_bytes: int
 
 
+@dataclass(frozen=True)
+class _BranchTelemetry:
+    """Prefix hybrid branch diagnostics while sharing one deadline."""
+
+    parent: Telemetry
+    prefix: str
+
+    def set_count(self, name: str, value: int) -> None:
+        self.parent.set_count(f"{self.prefix}_{name}", value)
+
+    def component(self, name: str):
+        return self.parent.component(f"{self.prefix}_{name}")
+
+    def check_deadline(self) -> None:
+        self.parent.check_deadline()
+
+    def enter(self, stage: str) -> None:
+        if stage != "grouping":
+            raise ResultInvariantError("hybrid branch requested an invalid stage")
+
+
 def run_compare(
     documents: Sequence[InputDocument],
     output_dir: Path,
@@ -111,7 +137,7 @@ def run_compare(
     limits: RunLimits,
     algorithm: AlgorithmConfig,
 ) -> RunSummary:
-    """Run exactly one explicitly selected algorithm and publish schema v4."""
+    """Run exactly one explicitly selected algorithm and publish atomically."""
 
     try:
         algorithm.validate()
@@ -151,7 +177,12 @@ def run_compare(
             tempfile.mkdtemp(prefix="compare-", dir=paths.temporary_root)
         )
         result_path = staging / "result.sqlite3"
-        storage = ResultStorage(result_path)
+        result_schema = (
+            HYBRID_SCHEMA_VERSION
+            if isinstance(config, HybridTableProseConfig)
+            else SCHEMA_VERSION
+        )
+        storage = ResultStorage(result_path, schema_version=result_schema)
 
         telemetry.enter("ingesting")
         ingest = _ingest_documents(
@@ -179,8 +210,51 @@ def run_compare(
                 telemetry,
                 temporary_run,
             )
+        elif isinstance(config, HybridTableProseConfig):
+            table_telemetry = _BranchTelemetry(telemetry, "table")
+            prose_telemetry = _BranchTelemetry(telemetry, "prose")
+            with telemetry.component("table_matching"):
+                spool, cache_info = _run_structured_simhash(
+                    ingest.documents,
+                    config.table,
+                    limits,
+                    storage,
+                    table_telemetry,
+                    temporary_run,
+                    unit_kind="table_row",
+                    group_prefix="table-",
+                    spool_name="table_edge_spool.sqlite3",
+                )
+            telemetry.set_size("table_edge_spool_peak_bytes", spool.peak_bytes)
+            table_spool_peak = spool.peak_bytes
+            spool.close()
+            spool = None
+            (temporary_run / "table_edge_spool.sqlite3").unlink()
+            prose_started = time.monotonic()
+            try:
+                spool = _run_local_reuse(
+                    ingest.documents,
+                    config.prose,
+                    limits,
+                    storage,
+                    prose_telemetry,
+                    temporary_run,
+                    group_prefix="prose-",
+                    spool_name="prose_edge_spool.sqlite3",
+                )
+            finally:
+                telemetry.add_component_seconds(
+                    "prose_matching", time.monotonic() - prose_started
+                )
+            telemetry.set_size("prose_edge_spool_peak_bytes", spool.peak_bytes)
+            telemetry.set_size(
+                "edge_spool_peak_bytes", max(table_spool_peak, spool.peak_bytes)
+            )
+            telemetry.enter("grouping")
         else:
             raise InvalidInputError("unsupported algorithm configuration")
+        if isinstance(config, HybridTableProseConfig):
+            _set_hybrid_ungrouped_counts(storage, telemetry)
         pruned_items = storage.prune_ungrouped_items()
         telemetry.set_count("pruned_ungrouped_items", pruned_items)
         telemetry.set_count(
@@ -191,6 +265,8 @@ def run_compare(
             "occurrences",
             int(storage.connection.execute("SELECT COUNT(*) FROM occurrences").fetchone()[0]),
         )
+        if isinstance(config, HybridTableProseConfig):
+            _set_hybrid_final_counts(storage, telemetry)
         storage.commit()
 
         # Each algorithm enters the common grouping stage immediately before its
@@ -198,7 +274,8 @@ def run_compare(
         telemetry.check_deadline()
         storage.commit()
         if spool is not None:
-            telemetry.set_size("edge_spool_peak_bytes", spool.peak_bytes)
+            if not isinstance(config, HybridTableProseConfig):
+                telemetry.set_size("edge_spool_peak_bytes", spool.peak_bytes)
             spool.close()
             spool = None
         shutil.rmtree(temporary_run)
@@ -210,10 +287,16 @@ def run_compare(
                 storage.connection,
                 expected_threshold=config.hamming_threshold,
             )
-        else:
+        elif isinstance(config, LocalReuseConfig):
             validate_local_reuse(
                 storage.connection,
                 expected_threshold=config.max_edit_ratio,
+            )
+        else:
+            validate_hybrid_table_prose(
+                storage.connection,
+                expected_hamming_threshold=config.table.hamming_threshold,
+                expected_edit_threshold=config.prose.max_edit_ratio,
             )
         storage.compact_and_close()
         storage = None
@@ -227,7 +310,9 @@ def run_compare(
             telemetry.set_size("result_budget_bytes", result_budget)
             if result_bytes > result_budget:
                 raise BudgetExceededError("result byte budget exceeded")
-        page_bytes, default_bytes = _measure_views(result_path)
+        page_bytes, default_bytes = _measure_views(
+            result_path, schema_version=result_schema
+        )
         telemetry.set_size("max_page_view_bytes", page_bytes)
         telemetry.set_size("default_view_bytes", default_bytes)
         if page_bytes > _MAX_PAGE_VIEW_BYTES:
@@ -309,8 +394,12 @@ def _run_structured_simhash(
     config: StructuredSimHashConfig,
     limits: RunLimits,
     storage: ResultStorage,
-    telemetry: Telemetry,
+    telemetry: Telemetry | _BranchTelemetry,
     temporary_run: Path,
+    *,
+    unit_kind: str | None = None,
+    group_prefix: str = "",
+    spool_name: str = "edge_spool.sqlite3",
 ) -> tuple[EdgeSpool, dict[str, int]]:
     occurrences: dict[int, list[tuple[int, str]]] = defaultdict(list)
     texts: dict[int, str] = {}
@@ -318,6 +407,10 @@ def _run_structured_simhash(
     hashes: dict[int, str] = {}
     for document in documents:
         for unit in document.parsed.match_units:
+            if unit_kind is not None and unit.unit_kind != unit_kind:
+                continue
+            if len(unit.canonical_text) < config.min_match_chars:
+                continue
             item_id = storage.insert_match_item(
                 item_kind="structured_unit",
                 display_text=unit.display_text,
@@ -345,7 +438,7 @@ def _run_structured_simhash(
     for index, group in enumerate(exact_groups, start=1):
         item_id = group.canonical_string_id
         storage.insert_group(
-            group_id=f"exact-{index:06d}",
+            group_id=f"{group_prefix}exact-{index:06d}",
             category="exact",
             representative_item_id=item_id,
             member_item_ids=(item_id,),
@@ -372,7 +465,7 @@ def _run_structured_simhash(
     telemetry.set_count("fingerprints", len(records))
 
     spool = EdgeSpool(
-        temporary_run / "edge_spool.sqlite3",
+        temporary_run / spool_name,
         max_bytes=limits.max_edge_spool_bytes,
         batch_size=EDGE_BATCH_SIZE,
         check_deadline=telemetry.check_deadline,
@@ -411,7 +504,7 @@ def _run_structured_simhash(
             for edge in edges
         )
         storage.insert_group(
-            group_id=f"similar-{index:06d}",
+            group_id=f"{group_prefix}similar-{index:06d}",
             category="similar",
             representative_item_id=group.representative_string_id,
             member_item_ids=group.member_string_ids,
@@ -428,8 +521,11 @@ def _run_local_reuse(
     config: LocalReuseConfig,
     limits: RunLimits,
     storage: ResultStorage,
-    telemetry: Telemetry,
+    telemetry: Telemetry | _BranchTelemetry,
     temporary_run: Path,
+    *,
+    group_prefix: str = "",
+    spool_name: str = "edge_spool.sqlite3",
 ) -> EdgeSpool:
     streams: list[LocalStream] = []
     block_indexes: dict[str, int] = {}
@@ -535,7 +631,7 @@ def _run_local_reuse(
     telemetry.enter("grouping")
     for index, item_id in enumerate(sorted(exact_items), start=1):
         storage.insert_group(
-            group_id=f"exact-{index:06d}",
+            group_id=f"{group_prefix}exact-{index:06d}",
             category="exact",
             representative_item_id=item_id,
             member_item_ids=(item_id,),
@@ -547,7 +643,7 @@ def _run_local_reuse(
         if pair[0] not in exact_items and pair[1] not in exact_items
     }
     spool = EdgeSpool(
-        temporary_run / "edge_spool.sqlite3",
+        temporary_run / spool_name,
         max_bytes=limits.max_edge_spool_bytes,
         batch_size=EDGE_BATCH_SIZE,
         check_deadline=telemetry.check_deadline,
@@ -573,7 +669,7 @@ def _run_local_reuse(
         for edge in representative_edges(spool, group):
             records.append(eligible_evidence[(edge.left_string_id, edge.right_string_id)])
         storage.insert_group(
-            group_id=f"similar-{index:06d}",
+            group_id=f"{group_prefix}similar-{index:06d}",
             category="similar",
             representative_item_id=group.representative_string_id,
             member_item_ids=group.member_string_ids,
@@ -585,6 +681,88 @@ def _run_local_reuse(
     telemetry.set_count("verified_edges", len(eligible_evidence))
     telemetry.set_count("permanent_evidence_edges", permanent_edges)
     return spool
+
+
+def _set_hybrid_ungrouped_counts(
+    storage: ResultStorage, telemetry: Telemetry
+) -> None:
+    for prefix, item_kind in (
+        ("table", "structured_unit"),
+        ("prose", "aligned_region"),
+    ):
+        count = int(
+            storage.connection.execute(
+                """SELECT COUNT(*) FROM match_items i
+                WHERE i.item_kind = ? AND NOT EXISTS (
+                    SELECT 1 FROM group_members m WHERE m.item_id = i.item_id
+                )""",
+                (item_kind,),
+            ).fetchone()[0]
+        )
+        telemetry.set_count(f"{prefix}_pruned_ungrouped_items", count)
+
+
+def _set_hybrid_final_counts(storage: ResultStorage, telemetry: Telemetry) -> None:
+    for prefix, item_kind in (
+        ("table", "structured_unit"),
+        ("prose", "aligned_region"),
+    ):
+        telemetry.set_count(
+            f"{prefix}_match_items",
+            int(
+                storage.connection.execute(
+                    "SELECT COUNT(*) FROM match_items WHERE item_kind = ?",
+                    (item_kind,),
+                ).fetchone()[0]
+            ),
+        )
+        telemetry.set_count(
+            f"{prefix}_occurrences",
+            int(
+                storage.connection.execute(
+                    """SELECT COUNT(*) FROM occurrences o
+                    JOIN match_items i ON i.item_id = o.item_id
+                    WHERE i.item_kind = ?""",
+                    (item_kind,),
+                ).fetchone()[0]
+            ),
+        )
+        for category in ("exact", "similar"):
+            telemetry.set_count(
+                f"{prefix}_{category}_groups",
+                int(
+                    storage.connection.execute(
+                        """SELECT COUNT(*) FROM match_groups g
+                        JOIN match_items i
+                          ON i.item_id = g.representative_item_id
+                        WHERE g.category = ? AND i.item_kind = ?""",
+                        (category, item_kind),
+                    ).fetchone()[0]
+                ),
+            )
+        telemetry.set_count(
+            f"{prefix}_permanent_evidence_edges",
+            int(
+                storage.connection.execute(
+                    """SELECT COUNT(*) FROM evidence_edges e
+                    JOIN match_items i ON i.item_id = e.left_item_id
+                    WHERE i.item_kind = ?""",
+                    (item_kind,),
+                ).fetchone()[0]
+            ),
+        )
+
+    for name in (
+        "exact_groups",
+        "similar_groups",
+        "verified_edges",
+        "permanent_evidence_edges",
+    ):
+        telemetry.set_count(
+            name,
+            telemetry.counts.get(f"table_{name}", 0)
+            + telemetry.counts.get(f"prose_{name}", 0),
+        )
 
 
 def _ingest_documents(
@@ -693,6 +871,7 @@ def _algorithm_manifest(
     config: AlgorithmConfig, repository_root: Path
 ) -> dict[str, Any]:
     components: dict[str, str] = {"normalizer": NORMALIZER_VERSION}
+    result_schema = SCHEMA_VERSION
     if isinstance(config, StructuredSimHashConfig):
         version = STRUCTURED_SIMHASH_VERSION
         components.update(
@@ -703,7 +882,7 @@ def _algorithm_manifest(
                 "grouping": GROUPING_VERSION,
             }
         )
-    else:
+    elif isinstance(config, LocalReuseConfig):
         version = LOCAL_REUSE_VERSION
         components.update(
             {
@@ -713,12 +892,27 @@ def _algorithm_manifest(
                 "grouping": LOCAL_GROUPING_VERSION,
             }
         )
+    else:
+        version = HYBRID_TABLE_PROSE_VERSION
+        result_schema = HYBRID_SCHEMA_VERSION
+        components.update(
+            {
+                "text_stream": TEXT_PARSER_VERSION,
+                "table_fingerprint": SIMHASH_VERSION,
+                "table_candidate": MIH_VERSION,
+                "table_grouping": GROUPING_VERSION,
+                "prose_text_stream": LOCAL_TEXT_STREAM_VERSION,
+                "prose_fingerprint": WINNOWING_VERSION,
+                "prose_verifier": ALIGNMENT_VERSION,
+                "prose_grouping": LOCAL_GROUPING_VERSION,
+            }
+        )
     return {
         "id": config.algorithm_id,
         "version": version,
         "components": components,
         "implementation_sha256": _implementation_sha256(repository_root),
-        "result_schema": SCHEMA_VERSION,
+        "result_schema": result_schema,
         "view_preview_chars": VIEW_PREVIEW_CHARS,
         "edge_batch_size": EDGE_BATCH_SIZE,
     }
@@ -871,8 +1065,8 @@ def _atomic_publish_directory(source: Path, target: Path) -> None:
     raise OSError(error_number, os.strerror(error_number))
 
 
-def _measure_views(result_path: Path) -> tuple[int, int]:
-    reader = ResultReader(result_path)
+def _measure_views(result_path: Path, *, schema_version: int) -> tuple[int, int]:
+    reader = ResultReader(result_path, schema_version=schema_version)
     try:
         pages: dict[str, list[dict[str, Any]]] = {"exact": [], "similar": []}
         maximum_page_bytes = 0

@@ -1,15 +1,18 @@
-# 两套文书匹配算法怎样共存
+# 三套文书匹配算法怎样共存
 
-> **更新触发点。** 修改结构预处理、任一算法的匹配语义、分组、schema v4、运行目录、预算执行机制或
+> **更新触发点。** 修改结构预处理、任一算法的匹配语义、分组、schema v4/v5、运行目录、预算执行机制或
 > 性能诊断口径时，
 > 必须在同一变更中更新本文；参数和表结构以代码与测试为权威。
 
 同一批文书现在可以回答两类不同问题：`structured-simhash` 判断完整段落或表格行是否相似，
 `local-reuse` 不依赖段落边界，寻找两份连续正文中复用过的局部区间，并保存可以直接高亮的编辑操作。
-二者不会混入同一次运行，也不会把不同 metric 伪装成同一种“距离”。
+前两种算法仍可独立复现；`hybrid-table-prose` 在一次运行中把完整表格行交给 SimHash、连续正文交给
+local-reuse。融合只发生在结果库中，两种 metric 不会被伪装成同一种“距离”。
 
 本文描述研究仓库已经实现的机制，不是 GovDoc-SaaS 的产品契约。选择和代价见
-`../design/0010-local-reuse-and-multi-algorithm-results.md`。
+`../design/0010-local-reuse-and-multi-algorithm-results.md`、
+`../design/0013-prose-local-reuse-scope.md` 和
+`../design/0014-hybrid-table-prose-algorithm.md`。
 
 ## 1. 共同外壳和分叉位置
 
@@ -20,17 +23,21 @@ flowchart LR
     B --> D[正文 / 表格行 match units]
     D --> E{显式算法}
     E -->|structured-simhash| F[完整 unit exact + SimHash / MIH]
-    E -->|local-reuse| G[连续 prose stream + Winnowing]
+    E -->|local-reuse| G[显式 all / prose stream + Winnowing]
+    E -->|hybrid-table-prose| L[table row → SimHash<br/>prose → local-reuse]
     G --> H[位置链 + 有界局部对齐]
     F --> I[代表中心分组]
     H --> I
-    C --> J[schema v4 SQLite]
+    L --> M[schema v5 SQLite]
+    C --> J[schema v4 / v5 SQLite]
     I --> J
-    J --> K[v1-v4 只读查看器]
+    M --> K[v1-v5 只读查看器]
+    J --> K
 ```
 
 公共外壳负责输入安全、资源预算、原子发布、匿名 manifest 和 source block 存储。算法参数使用 tagged config
-分开校验；一次运行只接收一个 config。成功结果只进入与算法同名的父目录，失败时删除文本数据库和临时边，
+分开校验；一次运行只接收一个 config。融合 config 内部再明确分成 `table` 和 `prose`，后者范围固定为
+`prose`。成功结果只进入与算法同名的父目录，失败时删除文本数据库和临时边，
 只留下不含原文的 `failure.json`。失败 schema v3 还保存白名单子阶段耗时、匿名累计工作量和峰值 RSS，不能
 保存路径、文本、单条 seed、chain 或 alignment 窗口。
 
@@ -69,8 +76,9 @@ HTML 表格先恢复行结构，无法确定归属的表格内容不参与匹配
 - `stream_scope=prose` 是正文候选，只构建连续正文 stream；表格仍切断前后正文，但不进入指纹和对齐；
 - `stream_scope=all` 用于复现历史基线，每个表格行仍是独立 stream，并允许历史上的跨类型候选。
 
-因此表格查重没有被取消：`structured-simhash` 继续输出完整表格行的 exact/SimHash 结果；正文候选把
-`local-reuse` 集中在跨段复制和局部增删改。两套算法仍分别运行和查看，不在同一个结果库混合 metric。
+因此表格查重没有被取消：`structured-simhash` 继续输出完整正文单元和表格行的 exact/SimHash 结果；正文候选把
+`local-reuse` 集中在跨段复制和局部增删改。第三种算法把这两项职责放进一次原子运行，但不建立
+table-prose 候选、证据边或分组。
 
 流中字符带有回到 source block 和原始 Markdown offset 的映射。一个 occurrence 因此可以包含多个有序
 source spans，查看器可把匹配区间和原始上下文分开显示。
@@ -138,7 +146,27 @@ region filtering 已不再是当前正文路线的热点。由于 stream 范围�
 548.75 秒完成并得到 294 个正文组；`002-21` 在 961.36 秒完成算法计算并得到 4,882 个正文组，但最终结果
 122,929,152 B 超过默认 100 MiB 预算，没有发布数据库。
 
-## 5. schema v4 和分组不变量
+## 5. `hybrid-table-prose`
+
+融合算法只解析一次输入。解析阶段保留短 prose，随后按 `MatchUnit.unit_kind` 分流：只有 canonical 长度至少
+8 字的 `table_row` 进入 exact、SimHash 和 MIH；只有 prose source block 进入连续正文 stream。表格 source
+block 是硬边界，表格前后的正文属于两个 stream，seed chain 和候选窗口都不能跨越它。
+
+两个分支分别建立组，ID 使用 `table-exact-*`、`table-similar-*`、`prose-exact-*` 和
+`prose-similar-*`。表格 similar 只保存 `simhash_hamming`，正文 similar 只保存 `edit_ratio` 和完整
+alignment ops。manifest 同时保存分支计数、总计数以及 `table_*`、`prose_*` 耗时；总 exact、similar 和
+永久证据边必须等于两个分支之和。
+
+表格分支完成后会关闭并删除临时边库，再启动正文分支，所以两者共享同一临时空间上限而不叠加占用。任一分支、
+共同 validator、结果字节或页面预算失败，整个 staging 目录都会删除；不存在“表格成功、正文失败”的残缺发布。
+
+2026-08-19 的真实 `001/002/006` 实验确认，融合没有改变正文分支的规范结果，也没有消除正文性能热点。
+`006-3` 默认预算内 11.66 秒完成；`001-2`、`002-21` 的完整诊断运行中，表格分支分别只用 3.03 和
+19.58 秒，正文分支仍用 611.52 和 941.34 秒。`002-21` 的 7,487 个表格 similar 组还表明完整行 SimHash
+会保留大量表格模板相似关系，是否有复核价值必须另做标注，不能由组数判断。完整匿名证据见
+`../reference/hybrid-table-prose-real-cases-2026-08-19.md`。
+
+## 6. schema v4/v5 和分组不变量
 
 v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 unit 和变长局部区间。
 `match_groups/group_members` 表达 exact 或 similar；`evidence_edges/edge_metrics/group_evidence` 表达带方向的
@@ -152,27 +180,33 @@ v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 
 - 每条证据存在跨文档 occurrence，且按 `lower/higher` 方向通过阈值；
 - source block、跨块 spans、字符串摘要和 SQLite 外键一致。
 
+融合算法写 schema v5，前两种算法继续写 v4。v5 只把 match item 的文本身份从全局 canonical 唯一改为
+`(item_kind, canonical)` 唯一，因此同一文字可以分别成为表格 item 和正文 item，字符串本身仍全局去重。
+v5 还强制组和证据边两端 item kind 一致：structured item 只能来自已识别表格行，aligned item 的全部 spans
+只能来自 prose；SimHash edge 不能有 alignment ops，local edge 必须有完整 alignment ops。
+
 删除未成组 item 后，writer 先截断 WAL、切回 DELETE journal，再执行 `VACUUM` 压实主库。有限结果字节预算只读取
 压实后的最终 `result.sqlite3` 物理大小，不能把 SQLite freelist 中已删除记录占用的空闲页算成规范结果。
 design `0012` 允许研究命令显式把 `timeout_seconds` 和 `max_result_bytes` 设为 `null`；此时仍然压实、校验并记录
 实际结果字节，只跳过对应预算失败。该能力不改变默认的 300 秒和动态/100 MiB 结果包络。
 
-历史 v1-v3 数据不迁移。查看器保留显式 legacy reader，并为 v4 使用独立查询分支；未知 v5 仍拒绝。
+历史 v1-v4 数据不迁移。查看器保留显式 legacy reader、v4 reader 和 v5 reader；未知 v6 仍拒绝。
 
-## 6. 运行身份和适用边界
+## 7. 运行身份和适用边界
 
 新结果位于：
 
 ```text
 experiments/results/
 ├── structured-simhash/<run>/
-└── local-reuse/<run>/
+├── local-reuse/<run>/
+└── hybrid-table-prose/<run>/
 ```
 
 同一输入的 sibling 运行共享匿名 `comparison_id`。查看器只有在 comparison ID、case ID 和文档摘要集合都一致
 时才提供算法切换，不按文件名或时间猜测。
 
-两条路线当前都只是研究候选。SimHash 适合完整结构单元的相似关系；局部复用适合跨段落复制、局部增删改的
+三条路线当前都只是研究候选。SimHash 适合完整结构单元的相似关系；局部复用适合跨段落复制、局部增删改的
 证据定位。Winnowing 不保证召回深度改写、密集 OCR 错误或完全 common-seed 区间。未完成律师双轴标注前，
 运行成功和候选数量不能解释为“精度更高”或“应替换另一算法”。
 

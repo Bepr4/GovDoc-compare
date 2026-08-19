@@ -1,6 +1,6 @@
 # 使用本地 compare 结果查看器
 
-> **已验证：2026-08-16。更新触发点。** 前端安装、构建命令、查看器启动命令、端口、结果目录或页面能力
+> **已验证：2026-08-19。更新触发点。** 前端安装、构建命令、查看器启动命令、端口、结果目录或页面能力
 > 改变时，必须同步重验并更新本文。
 
 查看器用于直接浏览已经完成的研究结果。它只监听本机，只读取 `experiments/results/` 中的
@@ -52,7 +52,9 @@ conda run --no-capture-output -n GovDoc-SaaS \
 4. 选择一组查看完整文本、证据 metric 和 occurrences；局部复用结果直接按规范 alignment ops 高亮；
 5. 选择 occurrence 查看所有相交 source blocks 及其前后原始块；
 6. schema v2/v3 的表格项会标明“已提取第 N 行用于匹配”，v3 宽容恢复的表格另标“修复后提取”；页面把
-   提取文本和原始表格 Markdown 分开显示。
+   提取文本和原始表格 Markdown 分开显示；
+7. schema v5 融合结果用“表格 SimHash”或“正文局部复用”标明组来源，分别显示 Hamming / edit ratio，
+   并把表格 candidate pair 与正文 alignment candidate 分开统计。
 
 按 `Ctrl+C` 停止服务。查看器不会自动打开浏览器，也不提供公网绑定、上传、下载或写入接口。
 
@@ -70,7 +72,7 @@ ssh -N -L 8765:127.0.0.1:8765 lihaoze@4090-server
 | 现象 | 原因与处理 |
 |---|---|
 | 运行未出现在列表 | 只列出含成功 manifest 的非 staging 目录；先用基线检查器核对运行状态 |
-| 显示“不支持的结果 schema” | 查看器只读 schema v1-v4；不要修改数据库，先确认结果是否来自未知新版本 |
+| 显示“不支持的结果 schema” | 查看器只读 schema v1-v5；不要修改数据库，先确认结果是否来自未知新版本 |
 | 没有“算法结果”切换框 | 历史结果没有 comparison ID，或另一运行的 comparison/case/文档摘要集合不完全一致；查看器不会猜 sibling |
 | 结果库不存在或无法读取 | 检查实验是否完整发布，不要从 staging、失败目录或外部路径打开 |
 | 页面只有空类别 | 该类别可能确实没有组，先清除长度和文档数筛选 |
@@ -82,7 +84,8 @@ ssh -N -L 8765:127.0.0.1:8765 lihaoze@4090-server
 
 ## 4. 本轮验证记录
 
-2026-08-16 使用 Node 20、npm 和 `GovDoc-SaaS` conda 环境验证：
+2026-08-16 首次使用 Node 20、npm 和 `GovDoc-SaaS` conda 环境验证；2026-08-19 增加 schema v5 后重新运行
+前端测试和生产构建：
 
 - 前端组件测试和生产构建通过；Python 常规测试通过，未配置真实数据环境变量时相关测试明确 skip；
 - 组件测试确认普通和修复表格均显示提取行、按父 source block 请求上下文、原始 HTML 以文本显示而不生成
@@ -90,8 +93,10 @@ ssh -N -L 8765:127.0.0.1:8765 lihaoze@4090-server
 - 以 `001-2` 的历史 schema v1 和本轮 schema v2 成功结果启动生产服务；静态页、运行概要、exact 详情和
   上下文请求均返回 HTTP 200，并通过摘要匹配解析出 2/2 个真实 Markdown basename；
 - v2 smoke 从一个真实 table-row exact occurrence 定位到父 HTML 表格 source block，并取得原始 Markdown；
-- legacy v1-v3 与 v4 使用显式读取分支；合成测试覆盖两级算法目录、严格 sibling 关联、跨块上下文、
+- legacy v1-v3、v4 与 v5 使用显式读取分支；合成测试覆盖三种算法目录、严格 sibling 关联、跨块上下文、
   direction-aware metric 和 alignment diff；
-- POST 返回 HTTP 405；兼容 smoke 只读检查了 77 份历史结果（schema v1 50 份、v2 19 份、v3 8 份）和
-  `004-2` 的两份 v4 sibling，查询错误和摘要变化均为 0；
-- 本轮未使用 GUI 浏览器做人工视觉回归，也尚未用两套算法重新跑七个真实用例；这些未验证项不能由组件测试替代。
+- v5 组件测试确认融合算法名称、两类组来源、两套阈值、两个最短长度和两类候选计数不会被压成共同分数；
+- POST 返回 HTTP 405；最新兼容 smoke 只读检查了 107 份可用结果（schema v1 50 份、v2 19 份、v3 8 份、
+  v4 27 份、v5 3 份），查询错误和摘要变化均为 0；
+- 本轮未使用 GUI 浏览器做人工视觉回归，也没有用三套算法重新跑全部七个真实用例；这些未验证项不能由
+  组件测试或本轮 `001/002/006` 融合实验替代。

@@ -16,7 +16,11 @@ def main() -> int:
     args = parser.parse_args()
 
     result_dir = args.result_dir.resolve()
-    if result_dir.parent.name in {"structured-simhash", "local-reuse"}:
+    if result_dir.parent.name in {
+        "structured-simhash",
+        "local-reuse",
+        "hybrid-table-prose",
+    }:
         results_root = result_dir.parent.parent
         run_id = f"{result_dir.parent.name}:{result_dir.name}"
     else:

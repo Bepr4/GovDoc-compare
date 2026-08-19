@@ -50,7 +50,7 @@ def main(
         "--algorithm",
         action="append",
         required=True,
-        choices=("structured-simhash", "local-reuse"),
+        choices=("structured-simhash", "local-reuse", "hybrid-table-prose"),
     )
     parser.add_argument("--hamming-threshold", type=int)
     parser.add_argument("--stream-scope", choices=("all", "prose"))
@@ -81,8 +81,7 @@ def main(
         parser.error("--max-blocks must be positive")
     if _SAFE_PREFIX_RE.fullmatch(args.output_prefix) is None:
         parser.error("--output-prefix is invalid")
-    local_flags = (
-        "stream_scope",
+    local_numeric_flags = (
         "kgram_chars",
         "window_hashes",
         "min_match_chars",
@@ -94,6 +93,7 @@ def main(
         "max_seed_pairs",
         "max_alignment_candidates",
     )
+    local_flags = ("stream_scope", *local_numeric_flags)
     if "local-reuse" in args.algorithm:
         missing = [name for name in local_flags if getattr(args, name) is None]
         if missing:
@@ -101,11 +101,28 @@ def main(
                 "local-reuse requires explicit parameters: "
                 + ", ".join(f"--{name.replace('_', '-')}" for name in missing)
             )
-    elif any(getattr(args, name) is not None for name in local_flags):
-        parser.error("local-reuse parameters require --algorithm local-reuse")
-    if "structured-simhash" not in args.algorithm and args.hamming_threshold is not None:
+    if "hybrid-table-prose" in args.algorithm:
+        missing = [
+            name
+            for name in ("hamming_threshold", *local_numeric_flags)
+            if getattr(args, name) is None
+        ]
+        if missing:
+            parser.error(
+                "hybrid-table-prose requires explicit parameters: "
+                + ", ".join(f"--{name.replace('_', '-')}" for name in missing)
+            )
+    if not {"local-reuse", "hybrid-table-prose"}.intersection(args.algorithm) and any(
+        getattr(args, name) is not None for name in local_flags
+    ):
         parser.error(
-            "--hamming-threshold requires --algorithm structured-simhash"
+            "local parameters require --algorithm local-reuse or hybrid-table-prose"
+        )
+    if not {"structured-simhash", "hybrid-table-prose"}.intersection(
+        args.algorithm
+    ) and args.hamming_threshold is not None:
+        parser.error(
+            "--hamming-threshold requires a SimHash-based algorithm"
         )
 
     repository_root = repository_root or Path(__file__).resolve().parents[1]
@@ -159,7 +176,7 @@ def main(
                     command.extend(["--timeout-seconds", str(args.timeout_seconds)])
                 if args.no_result_byte_limit:
                     command.append("--no-result-byte-limit")
-                if algorithm == "structured-simhash":
+                if algorithm in {"structured-simhash", "hybrid-table-prose"}:
                     command.extend(
                         [
                             "--hamming-threshold",
@@ -170,8 +187,13 @@ def main(
                             ),
                         ]
                     )
+                if algorithm == "local-reuse":
+                    selected_local_flags = local_flags
+                elif algorithm == "hybrid-table-prose":
+                    selected_local_flags = local_numeric_flags
                 else:
-                    for name in local_flags:
+                    selected_local_flags = ()
+                for name in selected_local_flags:
                         command.extend(
                             [f"--{name.replace('_', '-')}", str(getattr(args, name))]
                         )
