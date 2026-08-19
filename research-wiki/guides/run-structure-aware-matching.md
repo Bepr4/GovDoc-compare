@@ -1,4 +1,4 @@
-# 运行两套 compare 研究算法
+# 运行三套 compare 研究算法
 
 > **已验证：2026-08-19。更新触发点。** CLI、输出目录、算法参数、benchmark 或安全检查命令改变时，
 > 必须同步重验并更新本文。
@@ -61,26 +61,56 @@ conda run -n GovDoc-SaaS python -m govdoc_compare run \
 两次命令的 `comparison_id` 相同，case 和输入摘要也相同时，查看器才把它们列为可切换对照。ID 只能含安全
 字符，不能写客户名、文件名或路径。
 
+### 3.1 运行表格/正文融合算法
+
+融合算法必须显式给出 Hamming 阈值和全部 local-reuse 数值参数，但不接受 `--stream-scope`：正文范围固定为
+`prose`，表格固定按完整行进入 SimHash。
+
+```bash
+conda run -n GovDoc-SaaS python -m govdoc_compare run \
+  --algorithm hybrid-table-prose \
+  --comparison-id study-20260819-local-check \
+  --case-id local-check \
+  --hamming-threshold 10 \
+  --kgram-chars 16 \
+  --window-hashes 8 \
+  --min-match-chars 48 \
+  --max-seed-gap-chars 256 \
+  --max-diagonal-drift-chars 64 \
+  --alignment-band-chars 96 \
+  --max-edit-ratio 0.20 \
+  --max-seed-pair-product-per-key 100000 \
+  --max-seed-pairs 5000000 \
+  --max-alignment-candidates 250000 \
+  --input d0001=/read-only/path/a.md \
+  --input d0002=/read-only/path/b.md \
+  --output experiments/results/hybrid-table-prose/study-v1-local-check-r1
+```
+
+成功结果使用 schema v5。组 ID 的 `table-` / `prose-` 前缀和查看器中的“表格 SimHash”/“正文局部复用”
+标签说明证据来源；不能把两种 metric 换算成一个相似度。
+
 成功目录含 `result.sqlite3`、`manifest.json` 和 `summary.json`。安全检查只打印匿名计数和资源指标：
 
 ```bash
 conda run -n GovDoc-SaaS python research/inspect_result.py \
-  experiments/results/local-reuse/study-v1-local-check-r1
+  experiments/results/hybrid-table-prose/study-v1-local-check-r1
 ```
 
 ## 4. 对真实用例运行 sibling benchmark
 
-预计超过一分钟，必须放入可观察 tmux。`--algorithm` 可重复；同一 case/轮次会自动给两种算法生成相同
+预计超过一分钟，必须放入可观察 tmux。`--algorithm` 可重复；同一 case/轮次会自动给所选算法生成相同
 comparison ID：
 
 ```bash
-tmux new-session -s govdoc-compare-v4
+tmux new-session -s govdoc-compare-study
 conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
   --data-root /home/lihaoze/gov_test_data/compare \
   --runs 1 \
-  --output-prefix dual-study \
+  --output-prefix compare-study \
   --algorithm structured-simhash \
   --algorithm local-reuse \
+  --algorithm hybrid-table-prose \
   --hamming-threshold 10 \
   --stream-scope prose \
   --kgram-chars 16 \
@@ -210,6 +240,22 @@ tmux new-session -d -s govdoc-local-unbounded \
 
 `002-21` 已完成匹配、分组和验证，随后因默认结果预算失败，所以失败目录仍只有 `failure.json`。除非另有批准，
 不要因为已经取消墙钟就顺手关闭结果字节预算。
+
+### 4.4 融合算法真实实验
+
+2026-08-19 按第 3.1 节参数，对 `001-2`、`002-21`、`006-3` 串行各运行一次默认预算。结果是：`001`
+300 秒超时，`002` 超过默认 100,000 block 包络，`006` 在 11.66 秒内完成。
+
+design `0014` 已批准只对默认失败用例另起诊断补跑。复现命令仍使用第 4 节 benchmark，只选择融合算法与
+`001/002`，并增加：
+
+```bash
+--no-timeout --no-result-byte-limit --max-blocks 120000
+```
+
+不要关闭其他预算。该轮 `001`、`002` 分别在 626.14 和 1,020.49 秒完成；表格分支只用 3.03 和 19.58 秒，
+正文分支仍用 611.52 和 941.34 秒。完整参数、分支计数、结果体积和安全检查见
+`../reference/hybrid-table-prose-real-cases-2026-08-19.md`。
 
 ## 5. 失败判断
 

@@ -381,14 +381,24 @@ function ViewerPage({ route }: { route: Route }) {
         <Metric label="Exact 组" value={exactCount} />
         <Metric label="Similar 组" value={similarCount} />
         <Metric label="证据边" value={overview.database_counts.evidence_edges ?? 0} />
-        <Metric label="候选 pair" value={overview.manifest.counts.candidate_pairs ?? 0} />
+        {overview.run.algorithm_id === "hybrid-table-prose" ? (
+          <>
+            <Metric
+              label="表格候选 pair"
+              value={overview.manifest.counts.table_candidate_pairs ?? 0}
+            />
+            <Metric
+              label="正文对齐候选"
+              value={overview.manifest.counts.prose_alignment_candidates ?? 0}
+            />
+          </>
+        ) : (
+          <Metric label="候选 pair" value={overview.manifest.counts.candidate_pairs ?? 0} />
+        )}
         <Metric label="峰值内存" value={formatBytes(overview.manifest.peak_rss_bytes)} />
         <div className="config-note">
           <span>{algorithmConfigSummary(overview)}</span>
-          <span>
-            最短 {overview.manifest.config.algorithm.min_match_chars
-              ?? "—"} 字
-          </span>
+          <span>{minimumMatchSummary(overview)}</span>
         </div>
       </section>
 
@@ -558,6 +568,7 @@ function GroupItem({
       </div>
       <p>{group.text_preview ?? group.representative_preview}</p>
       <div className="group-facts">
+        {groupSource(group.group_id) && <span>{groupSource(group.group_id)}</span>}
         <span>{group.char_length.toLocaleString()} 字</span>
         <span>{group.document_count} 文档</span>
         <span>{group.occurrence_count} 位置</span>
@@ -597,7 +608,11 @@ function ExactView({
       <DetailHeader
         category="Exact"
         groupId={detail.group_id}
-        facts={[`${detail.char_length.toLocaleString()} 字`, `${detail.occurrences.length} 个位置`]}
+        facts={[
+          ...(groupSource(detail.group_id) ? [groupSource(detail.group_id)!] : []),
+          `${detail.char_length.toLocaleString()} 字`,
+          `${detail.occurrences.length} 个位置`,
+        ]}
       />
       <TextPanel
         title={occurrence?.unit_kind === "table_row"
@@ -644,7 +659,11 @@ function SimilarView({
       <DetailHeader
         category="Similar"
         groupId={detail.group_id}
-        facts={[`${detail.members.length} 个成员`, `${detail.char_length.toLocaleString()} 字代表文本`]}
+        facts={[
+          ...(groupSource(detail.group_id) ? [groupSource(detail.group_id)!] : []),
+          `${detail.members.length} 个成员`,
+          `${detail.char_length.toLocaleString()} 字代表文本`,
+        ]}
       />
       <div className="member-nav">
         <div>
@@ -1045,6 +1064,7 @@ function formatRunOption(run: RunRecord): string {
 function formatAlgorithm(value: string): string {
   if (value === "structured-simhash") return "结构化 SimHash";
   if (value === "local-reuse") return "局部复用";
+  if (value === "hybrid-table-prose") return "表格 + 正文融合";
   return "历史 / 未知算法";
 }
 
@@ -1067,10 +1087,33 @@ function metricDirection(evidence: SimilarMember["evidence"]): string {
 
 function algorithmConfigSummary(overview: Overview): string {
   const config = overview.manifest.config.algorithm;
-  if (overview.run.algorithm_id === "local-reuse") {
-    return `编辑比例 ≤ ${config.max_edit_ratio ?? "—"}`;
+  if (overview.run.algorithm_id === "hybrid-table-prose") {
+    const table = config.table as Record<string, number> | undefined;
+    const prose = config.prose as Record<string, number> | undefined;
+    return `表格 Hamming ≤ ${table?.hamming_threshold ?? "—"} · 正文编辑比例 ≤ ${prose?.max_edit_ratio ?? "—"}`;
   }
-  return `Hamming ≤ ${config.hamming_threshold ?? "—"}`;
+  const flat = config as Record<string, number>;
+  if (overview.run.algorithm_id === "local-reuse") {
+    return `编辑比例 ≤ ${flat.max_edit_ratio ?? "—"}`;
+  }
+  return `Hamming ≤ ${flat.hamming_threshold ?? "—"}`;
+}
+
+function minimumMatchSummary(overview: Overview): string {
+  const config = overview.manifest.config.algorithm;
+  if (overview.run.algorithm_id === "hybrid-table-prose") {
+    const table = config.table as Record<string, number> | undefined;
+    const prose = config.prose as Record<string, number> | undefined;
+    return `最短：表格 ${table?.min_match_chars ?? "—"} 字 · 正文 ${prose?.min_match_chars ?? "—"} 字`;
+  }
+  const flat = config as Record<string, number>;
+  return `最短 ${flat.min_match_chars ?? "—"} 字`;
+}
+
+function groupSource(groupId: string): string | null {
+  if (groupId.startsWith("table-")) return "表格 SimHash";
+  if (groupId.startsWith("prose-")) return "正文局部复用";
+  return null;
 }
 
 function evidenceSide(

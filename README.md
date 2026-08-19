@@ -29,7 +29,10 @@
   经显式参数可关闭墙钟和结果字节预算，并为指定实验提高有限 block 包络；
 - `research-wiki/design/0013-prose-local-reuse-scope.md` 已批准并落实配置契约：表格整行继续由
   `structured-simhash` 查重，`local-reuse` 显式选择历史 `all` 范围或只处理连续正文的 `prose` 范围；
-- 新运行统一使用 manifest v2 和算法无关 schema v4；局部复用已经实现连续 prose stream、Winnowing、
+- `research-wiki/design/0014-hybrid-table-prose-algorithm.md` 已批准并落实第三种独立算法
+  `hybrid-table-prose`：一次解析后把完整表格行交给 SimHash、连续正文交给 local-reuse，并原子发布一个结果；
+- 新运行统一使用 manifest v2；两条独立算法继续写 schema v4，融合算法使用 schema v5 允许同一文本分别形成
+  表格和正文 item；局部复用已经实现连续 prose stream、Winnowing、
   高频 context/common seed、位置链、有界局部编辑对齐、跨块 source spans 和规范 alignment ops；
 - 已实现结构感知 Markdown 分块与位置映射、两条算法路线、代表中心分组、SQLite 单一事实源、有界分页、
   预算熔断、CLI 和可生成同 comparison ID sibling 的 benchmark；
@@ -63,9 +66,16 @@
   仍作为上下文保留。随后按项目负责人要求只取消墙钟限制补跑：`001-2` 在 548.75 秒完成，得到 294 个正文组；
   `002-21` 在 961.36 秒完成匹配、分组和验证，得到 4,882 个正文组，但 122,929,152 B 的结果超过默认
   100 MiB 预算，因而没有发布数据库；完整匿名证据见
-  `research-wiki/reference/local-reuse-prose-scope-2026-08-19.md`。
+  `research-wiki/reference/local-reuse-prose-scope-2026-08-19.md`。同日落实 design `0014` 后，第三种
+  `hybrid-table-prose` 在默认预算下运行 `001/002/006`：`001` 在正文 alignment 超时，`002` 在 ingest
+  超过 100,000 block 包络，`006` 以 11.66 秒和 5,070,848 B 完成，得到 17 个表格组与 88 个正文组。
+  按已批准诊断边界补跑后，`001`、`002` 分别以 626.14 和 1,020.49 秒完成；表格分支只占 3.03 和
+  19.58 秒，正文分支仍占 611.52 和 941.34 秒。`002` 融合库为 141,426,688 B，仍超过默认 100 MiB。
+  完整匿名证据见 `research-wiki/reference/hybrid-table-prose-real-cases-2026-08-19.md`。
 
-两套算法共存的**代码和合成工程验收已完成**。历史真实结果已证明短内容、已识别页码和表格标签不再进入匹配，
+三套算法共存的**代码和合成工程验收已完成**。前两条独立路线保持可运行，融合路线的合成验收已证明两个分支
+分别等于 table-only / prose-only oracle、表格边界不会被跨越、同一 canonical 文本可形成两个不同来源的 item，
+且任一失败不会发布残缺 SQLite。历史真实结果已证明短内容、已识别页码和表格标签不再进入匹配，
 旧版 1,839 个失败表格块已恢复 19,506 个匹配单元，仅 3 处无法确定行归属的内容被排除。但文本关系质量和
 律师复核价值没有标注；首轮七用例实验暴露的结果空闲页预算问题已经修复，局部复用仍存在运行时间和研究
 包络问题。等价存储优化解决了已完成用例的主要工程常数，但完整七例证明超大对齐工作量、`003-10`
@@ -74,6 +84,10 @@
 优于 SimHash 或已经成为 SaaS 产品决策。正文限定已经消除表格局部结果和相应来源映射，但还没有解决
 `001/002` 的正文候选对齐爆炸，`002` 还超过默认结果体积预算；下一步需先补匿名候选分桶证据，再单独
 评审缓存、剪枝或结果表达优化。
+
+融合实验进一步确认：第三种算法解决的是“一个结果同时覆盖表格和正文”，没有解决 `001/002` 的正文性能问题；
+`002` 的 7,487 个表格 similar 组还说明完整行 SimHash 自身需要后续质量标注和表格专用研究，不能把新增组数
+直接解释成效果提升。
 
 ## 关联位置
 
@@ -133,7 +147,7 @@ conda run -n GovDoc-SaaS python -m pytest -q
 cd viewer-ui && npm ci && npm run test && npm run build
 ```
 
-两套算法的实际运行、结果检查和 sibling benchmark 步骤见
+三套算法的实际运行、结果检查和 sibling benchmark 步骤见
 `research-wiki/guides/run-structure-aware-matching.md`；浏览结果见
 `research-wiki/guides/use-local-result-viewer.md`。
 

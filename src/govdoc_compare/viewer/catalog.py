@@ -1,4 +1,4 @@
-"""Safely discover legacy flat and schema-v4 two-level result runs."""
+"""Safely discover legacy flat and schema-v4/v5 two-level result runs."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import sqlite3
 from typing import Any
 
 from govdoc_compare.config import (
+    HYBRID_TABLE_PROSE_VERSION,
     LOCAL_REUSE_VERSION,
     SIMHASH_VERSION,
     STRUCTURED_SIMHASH_VERSION,
@@ -24,10 +25,11 @@ _CASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _ALGORITHM_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+:-]{0,127}")
 _DOCUMENT_ID_RE = re.compile(r"d[0-9]{4}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_ALGORITHM_DIRS = {"structured-simhash", "local-reuse"}
+_ALGORITHM_DIRS = {"structured-simhash", "local-reuse", "hybrid-table-prose"}
 _ALGORITHM_VERSIONS = {
     "structured-simhash": frozenset({STRUCTURED_SIMHASH_VERSION}),
     "local-reuse": frozenset({"local-reuse-v1", LOCAL_REUSE_VERSION}),
+    "hybrid-table-prose": frozenset({HYBRID_TABLE_PROSE_VERSION}),
 }
 _VERSIONED_RUN_RE = re.compile(
     r"(?P<series>[A-Za-z0-9][A-Za-z0-9._-]{0,63})"
@@ -92,6 +94,50 @@ _SAFE_COUNT_NAMES = (
     "accepted_regions",
     "dominated_regions",
     "overlapping_regions",
+    "table_match_items",
+    "table_occurrences",
+    "table_pruned_ungrouped_items",
+    "table_exact_groups",
+    "table_fingerprints",
+    "table_candidate_pairs",
+    "table_verified_pairs",
+    "table_verified_edges",
+    "table_similar_groups",
+    "table_permanent_evidence_edges",
+    "prose_match_items",
+    "prose_occurrences",
+    "prose_pruned_ungrouped_items",
+    "prose_exact_groups",
+    "prose_verified_edges",
+    "prose_similar_groups",
+    "prose_permanent_evidence_edges",
+    "prose_local_streams",
+    "prose_stream_chars",
+    "prose_selected_fingerprints",
+    "prose_fingerprint_streams_completed",
+    "prose_posting_keys_processed",
+    "prose_seed_pair_upper_bound",
+    "prose_context_seed_pair_upper_bound",
+    "prose_common_seed_keys",
+    "prose_common_seed_occurrences",
+    "prose_common_seed_extensions",
+    "prose_seed_pairs_emitted",
+    "prose_stream_pairs_processed",
+    "prose_chain_left_offsets_scanned",
+    "prose_chain_right_offsets_scanned",
+    "prose_chain_endpoint_candidates",
+    "prose_chains_completed",
+    "prose_alignment_candidates",
+    "prose_alignments_started",
+    "prose_alignments_completed",
+    "prose_alignment_cells",
+    "prose_max_alignment_cells",
+    "prose_current_alignment_cells",
+    "prose_current_alignment_left_chars",
+    "prose_current_alignment_right_chars",
+    "prose_accepted_regions",
+    "prose_dominated_regions",
+    "prose_overlapping_regions",
 )
 _SAFE_SIZE_NAMES = (
     "input_bytes",
@@ -101,6 +147,8 @@ _SAFE_SIZE_NAMES = (
     "result_budget_bytes",
     "max_page_view_bytes",
     "default_view_bytes",
+    "table_edge_spool_peak_bytes",
+    "prose_edge_spool_peak_bytes",
 )
 _SAFE_STAGE_NAMES = (
     "created",
@@ -119,6 +167,24 @@ _SAFE_COMPONENT_NAMES = (
     "seed_chaining",
     "alignment",
     "region_filtering",
+    "table_exact_matching",
+    "table_stream_building",
+    "table_fingerprinting",
+    "table_candidate_search",
+    "table_seed_pairing",
+    "table_seed_chaining",
+    "table_alignment",
+    "table_region_filtering",
+    "prose_exact_matching",
+    "prose_stream_building",
+    "prose_fingerprinting",
+    "prose_candidate_search",
+    "prose_seed_pairing",
+    "prose_seed_chaining",
+    "prose_alignment",
+    "prose_region_filtering",
+    "table_matching",
+    "prose_matching",
 )
 _SAFE_CONFIG_NAMES = (
     "hamming_threshold",
@@ -178,7 +244,7 @@ class RunRecord:
 
 
 class ResultCatalog:
-    """Discover direct legacy runs plus allowlisted two-level v4 runs."""
+    """Discover direct legacy runs plus allowlisted two-level v4/v5 runs."""
 
     def __init__(self, results_root: Path) -> None:
         if results_root.is_symlink() or not results_root.is_dir():
@@ -270,8 +336,19 @@ class ResultCatalog:
                 "result_schema": _optional_int(algorithm.get("result_schema")),
             }
             comparison_id = _safe_case_id(manifest.get("comparison_id"))
+            if algorithm.get("id") == "hybrid-table-prose":
+                safe_algorithm_config: dict[str, Any] = {
+                    "table": _safe_numeric_config(
+                        _safe_mapping(algorithm_config.get("table"))
+                    ),
+                    "prose": _safe_numeric_config(
+                        _safe_mapping(algorithm_config.get("prose"))
+                    ),
+                }
+            else:
+                safe_algorithm_config = _safe_numeric_config(algorithm_config)
             safe_config = {
-                "algorithm": _safe_numeric_config(algorithm_config),
+                "algorithm": safe_algorithm_config,
                 "limits": _safe_numeric_config(limits),
             }
         else:
@@ -396,7 +473,7 @@ class ResultCatalog:
         if parent_algorithm is not None and algorithm != parent_algorithm:
             return RunRecord(**safe, available=False, error="目录与算法身份不一致")
         if parent_algorithm is None and schema == 2:
-            return RunRecord(**safe, available=False, error="v4 运行不在算法目录中")
+            return RunRecord(**safe, available=False, error="运行不在算法目录中")
         if database_path.is_symlink() or not database_path.is_file():
             return RunRecord(**safe, available=False, error="结果库不存在")
         try:
@@ -405,7 +482,14 @@ class ResultCatalog:
                 version = int(connection.execute("PRAGMA user_version").fetchone()[0])
                 if version not in SUPPORTED_SCHEMA_VERSIONS:
                     return RunRecord(**safe, available=False, error=f"不支持的结果 schema: {version}")
-                if schema == 2 and version != 4:
+                if version == 5 and algorithm != "hybrid-table-prose":
+                    return RunRecord(
+                        **safe,
+                        available=False,
+                        error="不支持的结果 schema: 5",
+                    )
+                expected_schema = 5 if algorithm == "hybrid-table-prose" else 4
+                if schema == 2 and version != expected_schema:
                     return RunRecord(**safe, available=False, error="manifest 与结果 schema 不一致")
                 declared_schema = _optional_int(
                     _safe_mapping(manifest.get("algorithm")).get("result_schema")
@@ -413,7 +497,7 @@ class ResultCatalog:
                 if schema == 2 and declared_schema != version:
                     return RunRecord(**safe, available=False, error="manifest 与结果 schema 不一致")
                 document_count = int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
-                if version == 4:
+                if version in {4, 5}:
                     exact_count = int(connection.execute("SELECT COUNT(*) FROM match_groups WHERE category = 'exact'").fetchone()[0])
                     similar_count = int(connection.execute("SELECT COUNT(*) FROM match_groups WHERE category = 'similar'").fetchone()[0])
                 else:

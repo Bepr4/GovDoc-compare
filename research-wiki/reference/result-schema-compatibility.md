@@ -10,13 +10,15 @@
 | 历史基线 | v1 | v1 | `results/<run>/` | 否 | 是，legacy reader |
 | 结构感知 / 表格来源 | v1 | v2 | `results/<run>/` | 否 | 是，legacy reader |
 | HTML 表格局部恢复 | v1 | v3 | `results/<run>/` | 否 | 是，legacy reader |
-| 多算法共同证据 | v2 | v4 | `results/<algorithm>/<run>/` | 是 | 是，v4 reader |
+| 两条独立算法 | v2 | v4 | `results/<algorithm>/<run>/` | 是 | 是，v4 reader |
+| 表格/正文融合算法 | v2 | v5 | `results/hybrid-table-prose/<run>/` | 是 | 是，v5 reader |
 
-v4 只允许父目录 `structured-simhash` 和 `local-reuse`。目录算法、manifest `algorithm.id` 和运行时选择必须
-一致；未知父目录、额外层级、软链接、manifest/SQLite 版本冲突和未知 v5 都拒绝。
+v4 只允许父目录 `structured-simhash` 和 `local-reuse`，v5 只允许 `hybrid-table-prose`。目录算法、manifest
+`algorithm.id` 和运行时选择必须一致；未知父目录、额外层级、软链接、manifest/SQLite 版本冲突和未知 v6
+都拒绝。不能只修改 SQLite `user_version` 把 v4 冒充为 v5。
 
-历史结果没有 `comparison_id`，可以单独查看但不能一键切算法。v4 sibling 只有在匿名 comparison ID、case ID
+历史结果没有 `comparison_id`，可以单独查看但不能一键切算法。v4/v5 sibling 只有在匿名 comparison ID、case ID
 和文档 SHA-256 集合同时一致时才关联。查看器不会按运行时间、run name 或输入文件名猜测。
 
-v4 的算法无关证据核心和 validator 不变量见 `../explanation/structure-aware-matching.md`。历史结果不迁移，
+v4/v5 的算法无关证据核心和 validator 不变量见 `../explanation/structure-aware-matching.md`。历史结果不迁移，
 也不由本仓库回写。

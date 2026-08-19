@@ -45,8 +45,10 @@ class ViewerQueries:
         self.connection.close()
 
     def counts(self) -> dict[str, int]:
-        if self.schema_version == 4:
-            reader = ResultReader(self.database_path)
+        if self.schema_version in {4, 5}:
+            reader = ResultReader(
+                self.database_path, schema_version=self.schema_version
+            )
             try:
                 return reader.counts()
             finally:
@@ -97,7 +99,7 @@ class ViewerQueries:
         if sort not in allowed_sorts[category]:
             raise ViewerQueryError("invalid group sort")
         offset = (page - 1) * page_size
-        if self.schema_version == 4:
+        if self.schema_version in {4, 5}:
             rows, total = self._fetch_v4_page(
                 category, page_size, offset, min_length, min_documents, sort
             )
@@ -120,8 +122,10 @@ class ViewerQueries:
         }
 
     def fetch_group_detail(self, category: str, group_id: str) -> dict[str, Any]:
-        if self.schema_version == 4:
-            reader = ResultReader(self.database_path)
+        if self.schema_version in {4, 5}:
+            reader = ResultReader(
+                self.database_path, schema_version=self.schema_version
+            )
             try:
                 return reader.fetch_group_detail(category, group_id)
             finally:
@@ -147,7 +151,7 @@ class ViewerQueries:
         end = block_index + radius
         if expanded_block is not None and not start <= expanded_block <= end:
             raise ViewerQueryError("expanded block is outside context")
-        if self.schema_version == 4 and occurrence_id is not None:
+        if self.schema_version in {4, 5} and occurrence_id is not None:
             if occurrence_id <= 0:
                 raise ViewerQueryError("invalid occurrence id")
             target_rows = self.connection.execute(

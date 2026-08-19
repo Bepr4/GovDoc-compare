@@ -492,4 +492,76 @@ describe("result viewer", () => {
       "/runs/local-reuse:local-v1-run/exact/exact-000001",
     ));
   });
+
+  it("labels table and prose groups inside a hybrid run", async () => {
+    const baseFetch = vi.mocked(fetch).getMockImplementation()!;
+    const hybridRun = {
+      ...run,
+      algorithm_id: "hybrid-table-prose",
+      result_schema: 5,
+    };
+    vi.mocked(fetch).mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === "/api/runs/sample-run") {
+        const payload = overviewPayload({
+          run: hybridRun,
+          comparison_runs: [hybridRun],
+        });
+        payload.manifest.config.algorithm = {
+          table: { hamming_threshold: 10, min_match_chars: 8 },
+          prose: { max_edit_ratio: 0.2, min_match_chars: 48 },
+        } as never;
+        payload.manifest.counts = {
+          table_candidate_pairs: 12,
+          prose_alignment_candidates: 34,
+        } as never;
+        return json(payload);
+      }
+      if (url.includes("/groups?") && url.includes("category=exact")) {
+        return json({
+          category: "exact",
+          page: 1,
+          page_size: 20,
+          total: 1,
+          has_more: false,
+          items: [{
+            group_id: "table-exact-000001",
+            item_kind: "structured_unit",
+            text_preview: "共同表格行",
+            char_length: 5,
+            document_count: 2,
+            occurrence_count: 2,
+          }],
+        });
+      }
+      if (url.endsWith("/groups/exact/table-exact-000001")) {
+        return json({
+          category: "exact",
+          group_id: "table-exact-000001",
+          item_kind: "structured_unit",
+          canonical_string_id: 1,
+          text: "共同表格行",
+          char_length: 5,
+          occurrences: [{
+            occurrence_id: 1,
+            document_id: "d0001",
+            block_index: 0,
+            source_block_index: 0,
+            unit_kind: "table_row",
+            source_spans: [{ start: 0, end: 5 }],
+          }],
+        });
+      }
+      return baseFetch(input, init);
+    });
+    window.history.replaceState({}, "", "/runs/sample-run/exact/table-exact-000001");
+    render(<App />);
+
+    expect(await screen.findByText("表格 + 正文融合")).toBeVisible();
+    expect(await screen.findAllByText("表格 SimHash")).not.toHaveLength(0);
+    expect(screen.getByText(/表格 Hamming ≤ 10 · 正文编辑比例 ≤ 0.2/)).toBeVisible();
+    expect(screen.getByText(/最短：表格 8 字 · 正文 48 字/)).toBeVisible();
+    expect(screen.getByText("表格候选 pair").parentElement).toHaveTextContent("12");
+    expect(screen.getByText("正文对齐候选").parentElement).toHaveTextContent("34");
+  });
 });

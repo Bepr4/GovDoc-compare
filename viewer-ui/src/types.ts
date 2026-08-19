@@ -4,7 +4,7 @@ export interface RunRecord {
   error: string | null;
   case_id: string | null;
   comparison_id: string | null;
-  algorithm_id: "structured-simhash" | "local-reuse" | null;
+  algorithm_id: "structured-simhash" | "local-reuse" | "hybrid-table-prose" | null;
   result_schema: number | null;
   started_at: string | null;
   document_count: number | null;
@@ -43,7 +43,7 @@ export interface Overview {
     counts: Record<string, number>;
     sizes: Record<string, number>;
     config: {
-      algorithm: Record<string, number>;
+      algorithm: Record<string, number | Record<string, number>>;
       limits: Record<string, number>;
     };
     algorithm: {

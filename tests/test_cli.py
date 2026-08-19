@@ -5,7 +5,12 @@ from pathlib import Path
 
 import pytest
 
-from govdoc_compare.config import LocalReuseConfig, RunLimits
+from govdoc_compare.config import (
+    HybridTableProseConfig,
+    LocalReuseConfig,
+    RunLimits,
+    StructuredSimHashConfig,
+)
 from govdoc_compare.cli import main
 from govdoc_compare.errors import (
     BudgetExceededError,
@@ -201,6 +206,48 @@ def test_cli_passes_the_complete_local_configuration(tmp_path, monkeypatch) -> N
 
     assert main(arguments) == 0
     assert captured["algorithm"] == LocalReuseConfig(**values)
+
+
+def test_cli_passes_hybrid_configuration_without_stream_scope(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    arguments = _arguments(tmp_path)
+    arguments[arguments.index("structured-simhash")] = "hybrid-table-prose"
+    output = tmp_path / "experiments" / "results" / "hybrid-table-prose" / "output"
+    arguments[arguments.index("--output") + 1] = str(output)
+    local_values = {
+        "kgram_chars": 4,
+        "window_hashes": 3,
+        "min_match_chars": 12,
+        "max_seed_gap_chars": 24,
+        "max_diagonal_drift_chars": 8,
+        "alignment_band_chars": 24,
+        "max_edit_ratio": 0.25,
+        "max_seed_pair_product_per_key": 100,
+        "max_seed_pairs": 10_000,
+        "max_alignment_candidates": 1_000,
+    }
+    arguments.extend(["--hamming-threshold", "9"])
+    for name, value in local_values.items():
+        arguments.extend([f"--{name.replace('_', '-')}", str(value)])
+    captured: dict[str, object] = {}
+
+    def complete(*args, **kwargs):
+        captured.update(kwargs)
+        return RunSummary("synthetic-2", output, "completed", {"documents": 2})
+
+    monkeypatch.setattr("govdoc_compare.cli.run_compare", complete)
+
+    assert main(arguments) == 0
+    assert captured["algorithm"] == HybridTableProseConfig(
+        table=StructuredSimHashConfig(hamming_threshold=9),
+        prose=LocalReuseConfig(stream_scope="prose", **local_values),
+    )
+
+    arguments.extend(["--stream-scope", "prose"])
+    with pytest.raises(SystemExit, match="2"):
+        main(arguments)
+    assert "stream-scope" in capsys.readouterr().err
 
 
 def test_cli_passes_explicit_unbounded_run_limits(tmp_path, monkeypatch) -> None:

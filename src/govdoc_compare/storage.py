@@ -1,4 +1,4 @@
-"""Algorithm-neutral SQLite schema v4 and bounded read access."""
+"""Algorithm-neutral SQLite schemas v4/v5 and bounded read access."""
 
 from __future__ import annotations
 
@@ -18,7 +18,8 @@ from govdoc_compare.models import (
 
 
 SCHEMA_VERSION = 4
-SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3, 4)
+HYBRID_SCHEMA_VERSION = 5
+SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3, 4, 5)
 VIEW_PREVIEW_CHARS = 200
 _METRIC_LABELS = {
     "simhash_hamming": "SimHash Hamming",
@@ -138,19 +139,32 @@ CREATE INDEX groups_by_category ON match_groups(category, group_id);
 CREATE INDEX evidence_by_right ON evidence_edges(right_item_id, left_item_id);
 """
 
+_SCHEMA_V5 = _SCHEMA.replace(
+    "canonical_string_id INTEGER NOT NULL UNIQUE REFERENCES strings(string_id)",
+    """canonical_string_id INTEGER NOT NULL REFERENCES strings(string_id),
+    UNIQUE(item_kind, canonical_string_id)""",
+)
+if _SCHEMA_V5 == _SCHEMA:
+    raise RuntimeError("schema v5 identity constraint was not applied")
+
 
 class ResultStorage:
-    """Transactional schema-v4 writer for one result database."""
+    """Transactional writer for one explicitly selected result schema."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, schema_version: int = SCHEMA_VERSION) -> None:
+        if schema_version not in {SCHEMA_VERSION, HYBRID_SCHEMA_VERSION}:
+            raise ValueError("ResultStorage only writes schema v4 or v5")
         self.path = path
+        self.schema_version = schema_version
         self.connection = sqlite3.connect(path)
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA journal_mode = WAL")
-        self.connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        self.connection.executescript(_SCHEMA)
+        self.connection.execute(f"PRAGMA user_version = {schema_version}")
+        self.connection.executescript(
+            _SCHEMA_V5 if schema_version == HYBRID_SCHEMA_VERSION else _SCHEMA
+        )
         self._string_ids: dict[str, int] = {}
-        self._item_by_canonical: dict[int, int] = {}
+        self._item_by_canonical: dict[int | tuple[str, int], int] = {}
         self._fingerprints: dict[int, int] = {}
         self._compatibility_errors: list[str] = []
 
@@ -219,7 +233,8 @@ class ResultStorage:
     ) -> int:
         display_id = self.intern_string(display_text)
         canonical_id = self.intern_string(canonical_text)
-        known = self._item_by_canonical.get(canonical_id)
+        item_key = self._item_key(item_kind, canonical_id)
+        known = self._item_by_canonical.get(item_key)
         if known is not None:
             row = self.connection.execute(
                 "SELECT item_kind FROM match_items WHERE item_id = ?", (known,)
@@ -234,8 +249,13 @@ class ResultStorage:
             (item_kind, display_id, canonical_id),
         )
         item_id = int(cursor.lastrowid)
-        self._item_by_canonical[canonical_id] = item_id
+        self._item_by_canonical[item_key] = item_id
         return item_id
+
+    def _item_key(self, item_kind: str, canonical_string_id: int) -> int | tuple[str, int]:
+        if self.schema_version == HYBRID_SCHEMA_VERSION:
+            return (item_kind, canonical_string_id)
+        return canonical_string_id
 
     def insert_item_occurrence(
         self,
@@ -311,7 +331,8 @@ class ResultStorage:
     def _ensure_item_for_string_ids(
         self, display_string_id: int, canonical_string_id: int, item_kind: str
     ) -> int:
-        known = self._item_by_canonical.get(canonical_string_id)
+        item_key = self._item_key(item_kind, canonical_string_id)
+        known = self._item_by_canonical.get(item_key)
         if known is not None:
             return known
         cursor = self.connection.execute(
@@ -321,7 +342,7 @@ class ResultStorage:
             (item_kind, display_string_id, canonical_string_id),
         )
         item_id = int(cursor.lastrowid)
-        self._item_by_canonical[canonical_string_id] = item_id
+        self._item_by_canonical[item_key] = item_id
         return item_id
 
     def insert_group(
@@ -691,6 +712,46 @@ class ResultStorage:
         if malformed_evidence or orphan_evidence:
             raise ResultInvariantError("similar evidence is malformed")
 
+        if self.schema_version == HYBRID_SCHEMA_VERSION:
+            mixed_groups = self.connection.execute(
+                """SELECT COUNT(*) FROM match_groups g WHERE (
+                    SELECT COUNT(DISTINCT i.item_kind)
+                    FROM group_members m
+                    JOIN match_items i ON i.item_id = m.item_id
+                    WHERE m.group_id = g.group_id
+                ) != 1"""
+            ).fetchone()[0]
+            mixed_edges = self.connection.execute(
+                """SELECT COUNT(*) FROM evidence_edges e
+                JOIN match_items li ON li.item_id = e.left_item_id
+                JOIN match_items ri ON ri.item_id = e.right_item_id
+                WHERE li.item_kind != ri.item_kind"""
+            ).fetchone()[0]
+            invalid_structured_sources = self.connection.execute(
+                """SELECT COUNT(*) FROM occurrences o
+                JOIN match_items i ON i.item_id = o.item_id
+                JOIN source_blocks sb ON sb.source_block_id = o.source_block_id
+                WHERE i.item_kind = 'structured_unit'
+                  AND (o.unit_kind != 'table_row'
+                    OR sb.block_kind NOT IN (
+                        'html_table', 'html_table_recovered', 'pipe_table'
+                    ))"""
+            ).fetchone()[0]
+            invalid_aligned_sources = self.connection.execute(
+                """SELECT COUNT(*) FROM occurrence_spans sp
+                JOIN occurrences o ON o.occurrence_id = sp.occurrence_id
+                JOIN match_items i ON i.item_id = o.item_id
+                JOIN source_blocks sb ON sb.source_block_id = sp.source_block_id
+                WHERE i.item_kind = 'aligned_region' AND sb.block_kind != 'prose'"""
+            ).fetchone()[0]
+            if (
+                mixed_groups
+                or mixed_edges
+                or invalid_structured_sources
+                or invalid_aligned_sources
+            ):
+                raise ResultInvariantError("hybrid item boundary is invalid")
+
     def validate_structured_simhash(self) -> None:
         from govdoc_compare.validation import validate_structured_simhash
 
@@ -705,6 +766,11 @@ class ResultStorage:
 
     def validate(self) -> None:
         self.validate_common()
+        if self.schema_version == HYBRID_SCHEMA_VERSION:
+            from govdoc_compare.validation import validate_hybrid_table_prose
+
+            validate_hybrid_table_prose(self.connection)
+            return
         verifiers = {
             str(row[0]) for row in self.connection.execute(
                 "SELECT DISTINCT verifier FROM evidence_edges"
@@ -731,16 +797,18 @@ class ResultStorage:
 
 
 class ResultReader:
-    """Read-only bounded access to one schema-v4 result."""
+    """Read-only bounded access to an explicitly selected v4/v5 result."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, schema_version: int = SCHEMA_VERSION) -> None:
+        if schema_version not in {SCHEMA_VERSION, HYBRID_SCHEMA_VERSION}:
+            raise ValueError("ResultReader only reads schema v4 or v5")
         self.path = path
         self.connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         self.connection.row_factory = sqlite3.Row
         version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
-        if version != SCHEMA_VERSION:
+        if version != schema_version:
             self.connection.close()
-            raise ValueError("ResultReader only reads schema v4")
+            raise ValueError(f"ResultReader expected schema v{schema_version}")
 
     def close(self) -> None:
         self.connection.close()

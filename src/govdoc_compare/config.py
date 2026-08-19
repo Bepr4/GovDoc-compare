@@ -10,6 +10,7 @@ TEXT_PARSER_VERSION = "structured-markdown-v2"
 NORMALIZER_VERSION = "legacy-whitespace-v1"
 SIMHASH_VERSION = "char-bigram-md5le64-v1"
 STRUCTURED_SIMHASH_VERSION = "structured-simhash-v1"
+HYBRID_TABLE_PROSE_VERSION = "hybrid-table-prose-v1"
 MIH_VERSION = "mih-4x16-v1"
 GROUPING_VERSION = "maximal-matching-star-v1"
 LOCAL_REUSE_VERSION = "local-reuse-v2"
@@ -19,7 +20,9 @@ WINNOWING_VERSION = "robust-winnowing-64-v1"
 ALIGNMENT_VERSION = "banded-local-edit-v1"
 EDGE_BATCH_SIZE = 10_000
 
-AlgorithmId: TypeAlias = Literal["structured-simhash", "local-reuse"]
+AlgorithmId: TypeAlias = Literal[
+    "structured-simhash", "local-reuse", "hybrid-table-prose"
+]
 
 
 @dataclass(frozen=True)
@@ -135,7 +138,29 @@ class LocalReuseConfig:
         return asdict(self)
 
 
-AlgorithmConfig: TypeAlias = StructuredSimHashConfig | LocalReuseConfig
+@dataclass(frozen=True)
+class HybridTableProseConfig:
+    """Configuration for table SimHash plus prose-only local reuse."""
+
+    table: StructuredSimHashConfig
+    prose: LocalReuseConfig
+    algorithm_id: Literal["hybrid-table-prose"] = field(
+        default="hybrid-table-prose", init=False
+    )
+
+    def validate(self) -> None:
+        self.table.validate()
+        self.prose.validate()
+        if self.prose.stream_scope != "prose":
+            raise ValueError("hybrid prose stream_scope is fixed at prose")
+
+    def as_manifest(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+AlgorithmConfig: TypeAlias = (
+    StructuredSimHashConfig | LocalReuseConfig | HybridTableProseConfig
+)
 
 
 # Kept as a source-compatible alias for callers of the completed baseline. New
