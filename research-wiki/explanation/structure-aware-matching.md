@@ -12,7 +12,10 @@ local-reuse。融合只发生在结果库中，两种 metric 不会被伪装成�
 本文描述研究仓库已经实现的机制，不是 GovDoc-SaaS 的产品契约。选择和代价见
 `../design/0010-local-reuse-and-multi-algorithm-results.md`、
 `../design/0013-prose-local-reuse-scope.md` 和
-`../design/0014-hybrid-table-prose-algorithm.md`。
+`../design/0014-hybrid-table-prose-algorithm.md`。SimHash 查看器的严格相邻展示规则见
+`../design/0015-simhash-adjacent-display-segments.md`、
+`../design/0016-simhash-group-sequence-evidence-tracks.md` 和
+`../design/0017-simhash-segment-type-boundary-correction.md`。
 
 ## 1. 共同外壳和分叉位置
 
@@ -65,6 +68,30 @@ HTML 表格先恢复行结构，无法确定归属的表格内容不参与匹配
 
 迁移到 v4 后，fingerprint 仍是临时计算对象，不写入规范结果。证据写成方向为 `lower` 的
 `simhash_hamming` metric；算法 validator 从 item 文本重算 SimHash 和 Hamming，防止持久化数值被篡改。
+
+### 3.1 查看器怎样把逐行结果组织成片段
+
+这一步只发生在只读查看器，不改变 SimHash 输入、分组或 SQLite。schema v4 `structured-simhash` 结果先固定
+有序左右文档对，再从现有 occurrence 和 direct edge 派生两侧都严格相邻的最大链：正文要求 source block
+序号连续；表格行要求属于同一个 source block 且行号连续。exact/similar、正文/表格或任一侧顺序变化都会断开。
+左右来源类型不同的关系只保留为 `mixed` 单项，不参与相邻合并。
+
+展示结构有三层：
+
+1. 外层片段按有序 group ID 序列组织，回答“连续的是哪些原始组”；
+2. Similar 片段内按有序的左右 item 和 direct edge 序列分成证据轨道，回答“哪套直接关系证明它们相似”；
+3. 同一轨道在不同来源位置重复出现时，位置全部保留并分页。
+
+Exact 没有多套 direct edge，因此每个外框只有一条轨道。逐行 group、item、edge、Hamming distance、threshold、
+occurrence 和 source span 都能继续复核；外框数不会覆盖 manifest 的原始组数。真实只读守恒结果见
+`../reference/simhash-display-segments-2026-08-19.md`。
+
+位置派生不会把左右重复 occurrence 的笛卡尔积作为宽 SQL 行或 `DisplayAtom` 全量存入内存。查看器分别读取
+unique occurrence、item-pair direct relation 和关系文本；每侧按正文/表格的既有相邻规则建立 previous/next
+指针，再流式走访关系格并只保留外框、轨道、精确 location_count 和最早位置。位置详情按页重新枚举目标轨道，
+只为当前页补查 source span；同一页在当前文档对内有界缓存，切换文档对时释放。当前走链安全包络是 2000 万格，
+超限明确报错。`001-2` Exact 的 5,500,467 格已经可派生；首次最深页仍可能因扫描 offset 出现秒级延迟。
+等价性和性能边界见 `../reference/simhash-lazy-location-derivation-2026-08-19.md`。
 
 ## 4. `local-reuse`
 

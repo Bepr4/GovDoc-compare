@@ -5,7 +5,7 @@ import sqlite3
 import pytest
 
 from govdoc_compare.viewer.queries import ViewerQueries, ViewerQueryError
-from tests.viewer.support import create_completed_run
+from tests.viewer.support import create_completed_run, create_segment_run
 
 
 def test_queries_page_detail_and_context(tmp_path) -> None:
@@ -99,3 +99,76 @@ def test_queries_reject_unknown_schema_v6(tmp_path) -> None:
 
     with pytest.raises(ViewerQueryError, match="unsupported result schema: 6"):
         ViewerQueries(database)
+
+
+def test_queries_derive_exact_and_similar_segments_without_writing(tmp_path) -> None:
+    run = create_segment_run(tmp_path / "results")
+    database = run / "result.sqlite3"
+    before = database.read_bytes()
+    reader = ViewerQueries(database)
+    try:
+        assert reader.documents() == [
+            {"document_id": "d0001", "ordinal": 0},
+            {"document_id": "d0002", "ordinal": 1},
+        ]
+        exact = reader.fetch_segment_page(
+            "exact", "d0001", "d0002", page_size=20
+        )
+        similar = reader.fetch_segment_page(
+            "similar", "d0001", "d0002", page_size=20
+        )
+        assert exact["total"] == 1
+        assert exact["items"][0]["unit_count"] == 2
+        assert similar["total"] == 1
+        assert similar["items"][0]["unit_count"] == 2
+        assert similar["items"][0]["track_count"] == 2
+        assert similar["items"][0]["location_count"] == 2
+        assert similar["items"][0]["worst_primary_value"] == 8
+
+        detail = reader.fetch_segment_detail(
+            "similar",
+            similar["items"][0]["segment_id"],
+            "d0001",
+            "d0002",
+        )
+        assert detail["track_count"] == 2
+        assert [unit["group_id"] for unit in detail["active_track"]["units"]] == [
+            "similar-000001",
+            "similar-000002",
+        ]
+        assert detail["active_track"]["locations"]["total"] == 1
+        assert detail["active_track"]["locations"]["items"][0]["units"][0][
+            "left_occurrence"
+        ]["source_block_index"] == 2
+        assert detail["active_track"]["locations"]["items"][0]["units"][0][
+            "left_occurrence"
+        ]["source_spans"]
+
+        other_track_id = detail["tracks"][1]["track_id"]
+        other = reader.fetch_segment_detail(
+            "similar",
+            similar["items"][0]["segment_id"],
+            "d0001",
+            "d0002",
+            track_id=other_track_id,
+        )
+        assert other["active_track"]["track_id"] == other_track_id
+        assert other["active_track"]["locations"]["items"][0]["units"][0][
+            "right_occurrence"
+        ]["source_block_index"] == 4
+    finally:
+        reader.close()
+    assert database.read_bytes() == before
+
+
+def test_queries_reject_segments_for_legacy_schema(tmp_path) -> None:
+    run = create_completed_run(tmp_path / "results")
+    connection = sqlite3.connect(run / "result.sqlite3")
+    connection.execute("PRAGMA user_version = 3")
+    connection.close()
+    reader = ViewerQueries(run / "result.sqlite3")
+    try:
+        with pytest.raises(ViewerQueryError, match="schema 4"):
+            reader.build_segment_index("exact", "d0001", "d0002")
+    finally:
+        reader.close()

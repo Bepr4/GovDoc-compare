@@ -6,6 +6,9 @@ import type {
   Overview,
   Page,
   RunRecord,
+  SegmentDetail,
+  SegmentSortKey,
+  SegmentSummary,
   SortKey,
 } from "./types";
 
@@ -67,6 +70,53 @@ export function getGroupDetail(
 ): Promise<GroupDetail> {
   return request(
     `/api/runs/${encodeURIComponent(runId)}/groups/${category}/${encodeURIComponent(groupId)}`,
+  );
+}
+
+export interface SegmentQuery {
+  category: Category;
+  leftDocumentId: string;
+  rightDocumentId: string;
+  page: number;
+  pageSize: 20 | 50 | 100;
+  minLength: number;
+  sort: SegmentSortKey;
+}
+
+export function getSegments(
+  runId: string,
+  query: SegmentQuery,
+): Promise<Page<SegmentSummary>> {
+  const params = new URLSearchParams({
+    category: query.category,
+    left_document_id: query.leftDocumentId,
+    right_document_id: query.rightDocumentId,
+    page: String(query.page),
+    page_size: String(query.pageSize),
+    min_length: String(query.minLength),
+    sort: query.sort,
+  });
+  return request(`/api/runs/${encodeURIComponent(runId)}/segments?${params.toString()}`);
+}
+
+export function getSegmentDetail(
+  runId: string,
+  category: Category,
+  segmentId: string,
+  leftDocumentId: string,
+  rightDocumentId: string,
+  locationPage: number,
+  trackId?: string,
+): Promise<SegmentDetail> {
+  const params = new URLSearchParams({
+    left_document_id: leftDocumentId,
+    right_document_id: rightDocumentId,
+    location_page: String(locationPage),
+    location_page_size: "20",
+  });
+  if (trackId !== undefined) params.set("track_id", trackId);
+  return request(
+    `/api/runs/${encodeURIComponent(runId)}/segments/${category}/${encodeURIComponent(segmentId)}?${params.toString()}`,
   );
 }
 

@@ -1,6 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { getContext, getGroupDetail, getGroups, getOverview, getRuns } from "./api";
+import {
+  getContext,
+  getGroupDetail,
+  getGroups,
+  getOverview,
+  getRuns,
+  getSegmentDetail,
+  getSegments,
+} from "./api";
 import type {
   Category,
   ContextResult,
@@ -10,21 +18,37 @@ import type {
   Overview,
   Page,
   RunRecord,
+  SegmentDetail,
+  SegmentSortKey,
+  SegmentSummary,
   SimilarMember,
   SortKey,
 } from "./types";
 
-type Route = { runId: string | null; category: Category; groupId: string | null };
+type ViewMode = "segments" | "groups";
+type Route = {
+  runId: string | null;
+  category: Category;
+  groupId: string | null;
+  view: ViewMode;
+  leftDocumentId?: string | null;
+  rightDocumentId?: string | null;
+};
 
 function readRoute(): Route {
   const match = window.location.pathname.match(
     /^\/runs\/([^/]+)(?:\/(exact|similar)(?:\/([^/]+))?)?$/,
   );
-  if (!match) return { runId: null, category: "exact", groupId: null };
+  const requestedView = new URLSearchParams(window.location.search).get("view");
+  const view: ViewMode = requestedView === "segments" ? "segments" : "groups";
+  if (!match) return { runId: null, category: "exact", groupId: null, view };
   return {
     runId: decodeURIComponent(match[1]),
     category: (match[2] as Category | undefined) ?? "exact",
     groupId: match[3] ? decodeURIComponent(match[3]) : null,
+    view,
+    leftDocumentId: new URLSearchParams(window.location.search).get("left_document_id"),
+    rightDocumentId: new URLSearchParams(window.location.search).get("right_document_id"),
   };
 }
 
@@ -34,7 +58,12 @@ function pushRoute(route: Route): void {
         route.groupId ? `/${encodeURIComponent(route.groupId)}` : ""
       }`
     : "/";
-  window.history.pushState({}, "", path);
+  const params = new URLSearchParams();
+  if (route.view === "segments") params.set("view", "segments");
+  if (route.leftDocumentId) params.set("left_document_id", route.leftDocumentId);
+  if (route.rightDocumentId) params.set("right_document_id", route.rightDocumentId);
+  const query = params.toString();
+  window.history.pushState({}, "", query ? `${path}?${query}` : path);
   window.dispatchEvent(new PopStateEvent("popstate"));
 }
 
@@ -50,11 +79,18 @@ export function App() {
   return route.runId ? (
     <ViewerPage route={route} />
   ) : (
-    <RunList onOpen={(runId) => pushRoute({ runId, category: "exact", groupId: null })} />
+    <RunList
+      onOpen={(run) => pushRoute({
+        runId: run.run_id,
+        category: "exact",
+        groupId: null,
+        view: supportsSegments(run) ? "segments" : "groups",
+      })}
+    />
   );
 }
 
-function RunList({ onOpen }: { onOpen: (runId: string) => void }) {
+function RunList({ onOpen }: { onOpen: (run: RunRecord) => void }) {
   const [runs, setRuns] = useState<Page<RunRecord> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedDate, setSelectedDate] = useState("");
@@ -109,7 +145,7 @@ function RunList({ onOpen }: { onOpen: (runId: string) => void }) {
           aria-label="选择实验运行"
           onSubmit={(event) => {
             event.preventDefault();
-            onOpen(selectedRun.run_id);
+            onOpen(selectedRun);
           }}
         >
           <div className="picker-heading">
@@ -276,6 +312,10 @@ function ViewerPage({ route }: { route: Route }) {
   }, [route.category]);
 
   useEffect(() => {
+    if (route.view !== "groups") {
+      setGroupPage(null);
+      return;
+    }
     let active = true;
     setGroupPage(null);
     setError(null);
@@ -291,7 +331,12 @@ function ViewerPage({ route }: { route: Route }) {
         if (!active) return;
         setGroupPage(result);
         if (!route.groupId && result.items.length > 0) {
-          pushRoute({ runId, category: route.category, groupId: result.items[0].group_id });
+          pushRoute({
+            runId,
+            category: route.category,
+            groupId: result.items[0].group_id,
+            view: "groups",
+          });
         }
       })
       .catch((reason: Error) => {
@@ -300,9 +345,13 @@ function ViewerPage({ route }: { route: Route }) {
     return () => {
       active = false;
     };
-  }, [runId, route.category, page, pageSize, minLength, minDocuments, sort, route.groupId]);
+  }, [runId, route.category, route.view, page, pageSize, minLength, minDocuments, sort, route.groupId]);
 
   useEffect(() => {
+    if (route.view !== "groups") {
+      setDetail(null);
+      return;
+    }
     if (!route.groupId) {
       setDetail(null);
       return;
@@ -323,11 +372,17 @@ function ViewerPage({ route }: { route: Route }) {
     return () => {
       active = false;
     };
-  }, [runId, route.category, route.groupId]);
+  }, [runId, route.category, route.groupId, route.view]);
 
   function changeCategory(category: Category) {
-    pushRoute({ runId, category, groupId: null });
+    pushRoute({ runId, category, groupId: null, view: route.view });
   }
+
+  useEffect(() => {
+    if (overview && route.view === "segments" && !supportsSegments(overview.run)) {
+      pushRoute({ runId, category: route.category, groupId: null, view: "groups" });
+    }
+  }, [overview, route.category, route.view, runId]);
 
   if (loading) return <Loading label="正在打开结果…" />;
   if (error && !overview) return <ErrorPanel message={error} onBack={() => pushRoute(readRouteRoot())} />;
@@ -354,11 +409,19 @@ function ViewerPage({ route }: { route: Route }) {
                 <select
                   aria-label="算法结果"
                   value={runId}
-                  onChange={(event) => pushRoute({
-                    runId: event.target.value,
-                    category: route.category,
-                    groupId: null,
-                  })}
+                  onChange={(event) => {
+                    const target = overview.comparison_runs.find(
+                      (candidate) => candidate.run_id === event.target.value,
+                    );
+                    pushRoute({
+                      runId: event.target.value,
+                      category: route.category,
+                      groupId: null,
+                      view: route.view === "segments" && target && supportsSegments(target)
+                        ? "segments"
+                        : "groups",
+                    });
+                  }}
                 >
                   {overview.comparison_runs.map((run) => (
                     <option key={run.run_id} value={run.run_id}>
@@ -396,13 +459,32 @@ function ViewerPage({ route }: { route: Route }) {
           <Metric label="候选 pair" value={overview.manifest.counts.candidate_pairs ?? 0} />
         )}
         <Metric label="峰值内存" value={formatBytes(overview.manifest.peak_rss_bytes)} />
+        {supportsSegments(overview.run) && (
+          <button
+            className="view-mode-button"
+            onClick={() => pushRoute({
+              runId,
+              category: route.category,
+              groupId: null,
+              view: route.view === "segments" ? "groups" : "segments",
+            })}
+          >
+            {route.view === "segments" ? "查看原始逐行组" : "查看连续片段"}
+          </button>
+        )}
         <div className="config-note">
           <span>{algorithmConfigSummary(overview)}</span>
           <span>{minimumMatchSummary(overview)}</span>
         </div>
       </section>
 
-      <main className="workspace">
+      {route.view === "segments" ? (
+        <SegmentWorkspace
+          runId={runId}
+          route={route}
+          overview={overview}
+        />
+      ) : <main className="workspace">
         <aside className="group-sidebar">
           <div className="category-tabs" role="tablist" aria-label="匹配类别">
             <button
@@ -425,7 +507,12 @@ function ViewerPage({ route }: { route: Route }) {
               onSubmit={(event) => {
                 event.preventDefault();
                 const groupId = jumpGroupId.trim();
-                if (groupId) pushRoute({ runId, category: route.category, groupId });
+                if (groupId) pushRoute({
+                  runId,
+                  category: route.category,
+                  groupId,
+                  view: "groups",
+                });
               }}
             >
               <label>
@@ -510,7 +597,12 @@ function ViewerPage({ route }: { route: Route }) {
                 category={route.category}
                 active={route.groupId === group.group_id}
                 onClick={() =>
-                  pushRoute({ runId, category: route.category, groupId: group.group_id })
+                  pushRoute({
+                    runId,
+                    category: route.category,
+                    groupId: group.group_id,
+                    view: "groups",
+                  })
                 }
               />
             ))}
@@ -540,8 +632,566 @@ function ViewerPage({ route }: { route: Route }) {
           )}
           {!detailLoading && !detail && <Empty text="从左侧选择一个匹配组。" />}
         </section>
-      </main>
+      </main>}
     </div>
+  );
+}
+
+function SegmentWorkspace({
+  runId,
+  route,
+  overview,
+}: {
+  runId: string;
+  route: Route;
+  overview: Overview;
+}) {
+  const documents = overview.documents;
+  const documentIds = documents.map((document) => document.document_id);
+  const defaultLeft = documentIds[0] ?? "";
+  const defaultRight = documentIds[1] ?? "";
+  const leftDocumentId = documentIds.includes(route.leftDocumentId ?? "")
+    ? route.leftDocumentId!
+    : defaultLeft;
+  const rightCandidate = documentIds.includes(route.rightDocumentId ?? "")
+    ? route.rightDocumentId!
+    : defaultRight;
+  const rightDocumentId = rightCandidate === leftDocumentId
+    ? documentIds.find((documentId) => documentId !== leftDocumentId) ?? ""
+    : rightCandidate;
+  const [segmentPage, setSegmentPage] = useState<Page<SegmentSummary> | null>(null);
+  const [detail, setDetail] = useState<SegmentDetail | null>(null);
+  const [pairCounts, setPairCounts] = useState<Record<Category, number | null>>({
+    exact: null,
+    similar: null,
+  });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<20 | 50 | 100>(20);
+  const [minLength, setMinLength] = useState(0);
+  const [sort, setSort] = useState<SegmentSortKey>("source");
+  const [locationPage, setLocationPage] = useState(1);
+  const [trackSelection, setTrackSelection] = useState<{
+    segmentId: string;
+    trackId: string;
+  } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [detailLoading, setDetailLoading] = useState(false);
+
+  useEffect(() => {
+    if (!leftDocumentId || !rightDocumentId) return;
+    if (
+      route.leftDocumentId !== leftDocumentId
+      || route.rightDocumentId !== rightDocumentId
+    ) {
+      pushRoute({
+        runId,
+        category: route.category,
+        groupId: null,
+        view: "segments",
+        leftDocumentId,
+        rightDocumentId,
+      });
+    }
+  }, [leftDocumentId, rightDocumentId, route.category, route.leftDocumentId, route.rightDocumentId, runId]);
+
+  useEffect(() => {
+    setPage(1);
+    setSort("source");
+    setLocationPage(1);
+  }, [route.category, route.groupId, leftDocumentId, rightDocumentId]);
+
+  useEffect(() => {
+    if (!leftDocumentId || !rightDocumentId) return;
+    let active = true;
+    Promise.all(
+      (["exact", "similar"] as Category[]).map((category) =>
+        getSegments(runId, {
+          category,
+          leftDocumentId,
+          rightDocumentId,
+          page: 1,
+          pageSize: 20,
+          minLength: 0,
+          sort: "source",
+        }),
+      ),
+    )
+      .then(([exact, similar]) => {
+        if (active) setPairCounts({ exact: exact.total, similar: similar.total });
+      })
+      .catch((reason: Error) => {
+        if (active) setError(reason.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [leftDocumentId, rightDocumentId, runId]);
+
+  useEffect(() => {
+    if (!leftDocumentId || !rightDocumentId) return;
+    let active = true;
+    setSegmentPage(null);
+    setError(null);
+    getSegments(runId, {
+      category: route.category,
+      leftDocumentId,
+      rightDocumentId,
+      page,
+      pageSize,
+      minLength,
+      sort,
+    })
+      .then((result) => {
+        if (!active) return;
+        setSegmentPage(result);
+        if (!route.groupId && result.items.length > 0) {
+          pushRoute({
+            runId,
+            category: route.category,
+            groupId: result.items[0].segment_id,
+            view: "segments",
+            leftDocumentId,
+            rightDocumentId,
+          });
+        }
+      })
+      .catch((reason: Error) => {
+        if (active) setError(reason.message);
+      });
+    return () => {
+      active = false;
+    };
+  }, [leftDocumentId, minLength, page, pageSize, rightDocumentId, route.category, route.groupId, runId, sort]);
+
+  useEffect(() => {
+    if (!route.groupId || !leftDocumentId || !rightDocumentId) {
+      setDetail(null);
+      return;
+    }
+    let active = true;
+    const selectedTrackId = trackSelection?.segmentId === route.groupId
+      ? trackSelection.trackId
+      : undefined;
+    setDetailLoading(true);
+    setError(null);
+    getSegmentDetail(
+      runId,
+      route.category,
+      route.groupId,
+      leftDocumentId,
+      rightDocumentId,
+      locationPage,
+      selectedTrackId,
+    )
+      .then((result) => {
+        if (active) setDetail(result);
+      })
+      .catch((reason: Error) => {
+        if (active) setError(reason.message);
+      })
+      .finally(() => {
+        if (active) setDetailLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [leftDocumentId, locationPage, rightDocumentId, route.category, route.groupId, runId, trackSelection]);
+
+  function selectPair(nextLeft: string, nextRight: string) {
+    pushRoute({
+      runId,
+      category: route.category,
+      groupId: null,
+      view: "segments",
+      leftDocumentId: nextLeft,
+      rightDocumentId: nextRight,
+    });
+  }
+
+  function changeCategory(category: Category) {
+    pushRoute({
+      runId,
+      category,
+      groupId: null,
+      view: "segments",
+      leftDocumentId,
+      rightDocumentId,
+    });
+  }
+
+  if (documents.length < 2) {
+    return <main className="workspace"><ErrorPanel message="连续片段至少需要两份文档。" /></main>;
+  }
+
+  return (
+    <main className="workspace">
+      <aside className="group-sidebar">
+        <div className="category-tabs" role="tablist" aria-label="匹配片段类别">
+          <button
+            className={route.category === "exact" ? "active" : ""}
+            onClick={() => changeCategory("exact")}
+          >
+            Exact 片段 <b>{pairCounts.exact?.toLocaleString() ?? "…"}</b>
+          </button>
+          <button
+            className={route.category === "similar" ? "active" : ""}
+            onClick={() => changeCategory("similar")}
+          >
+            Similar 片段 <b>{pairCounts.similar?.toLocaleString() ?? "…"}</b>
+          </button>
+        </div>
+
+        <div className="filters segment-filters">
+          <label className="wide">
+            <span>左侧文档</span>
+            <select
+              aria-label="左侧文档"
+              value={leftDocumentId}
+              onChange={(event) => selectPair(event.target.value, rightDocumentId)}
+            >
+              {documentIds.map((documentId) => (
+                <option key={documentId} value={documentId} disabled={documentId === rightDocumentId}>
+                  {documentLabel(documentId, overview.document_labels)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="wide">
+            <span>右侧文档</span>
+            <select
+              aria-label="右侧文档"
+              value={rightDocumentId}
+              onChange={(event) => selectPair(leftDocumentId, event.target.value)}
+            >
+              {documentIds.map((documentId) => (
+                <option key={documentId} value={documentId} disabled={documentId === leftDocumentId}>
+                  {documentLabel(documentId, overview.document_labels)}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            <span>片段最小长度</span>
+            <input
+              aria-label="片段最小长度"
+              type="number"
+              min="0"
+              value={minLength}
+              onChange={(event) => {
+                setPage(1);
+                setMinLength(Math.max(0, Number(event.target.value)));
+              }}
+            />
+          </label>
+          <label>
+            <span>排序</span>
+            <select
+              aria-label="片段排序"
+              value={sort}
+              onChange={(event) => {
+                setPage(1);
+                setSort(event.target.value as SegmentSortKey);
+              }}
+            >
+              <option value="source">左文档原文顺序</option>
+              <option value="length_desc">长度从长到短</option>
+              <option value="length_asc">长度从短到长</option>
+              {route.category === "similar" && <option value="distance_desc">最差距离从大到小</option>}
+              {route.category === "similar" && <option value="distance_asc">最差距离从小到大</option>}
+            </select>
+          </label>
+        </div>
+
+        <div className="list-heading">
+          <span>{segmentPage ? `${segmentPage.total.toLocaleString()} 个片段` : "读取中…"}</span>
+          <select
+            aria-label="每页片段数"
+            value={pageSize}
+            onChange={(event) => {
+              setPage(1);
+              setPageSize(Number(event.target.value) as 20 | 50 | 100);
+            }}
+          >
+            <option value="20">20 / 页</option>
+            <option value="50">50 / 页</option>
+            <option value="100">100 / 页</option>
+          </select>
+        </div>
+
+        <div className="group-list" aria-label="连续匹配片段清单">
+          {!segmentPage && <Loading label="正在组织连续片段…" compact />}
+          {segmentPage?.items.length === 0 && <Empty text="当前文档对没有符合条件的片段。" />}
+          {segmentPage?.items.map((segment) => (
+            <SegmentItem
+              key={segment.segment_id}
+              segment={segment}
+              active={route.groupId === segment.segment_id}
+              onClick={() => pushRoute({
+                runId,
+                category: route.category,
+                groupId: segment.segment_id,
+                view: "segments",
+                leftDocumentId,
+                rightDocumentId,
+              })}
+            />
+          ))}
+        </div>
+
+        <div className="pagination">
+          <button disabled={page === 1} onClick={() => setPage((value) => value - 1)}>
+            上一页
+          </button>
+          <span>第 {page} 页</span>
+          <button disabled={!segmentPage?.has_more} onClick={() => setPage((value) => value + 1)}>
+            下一页
+          </button>
+        </div>
+      </aside>
+
+      <section className="detail-pane">
+        {error && <ErrorPanel message={error} />}
+        {detailLoading && <Loading label="正在读取片段证据…" />}
+        {!detailLoading && detail && (
+          <SegmentDetailView
+            key={`${detail.segment_id}-${detail.active_track.track_id}-${locationPage}`}
+            runId={runId}
+            detail={detail}
+            documentLabels={overview.document_labels}
+            onOpenGroup={(groupId) => pushRoute({
+              runId,
+              category: detail.category,
+              groupId,
+              view: "groups",
+            })}
+            onLocationPage={setLocationPage}
+            onTrack={(trackId) => {
+              setLocationPage(1);
+              setTrackSelection({ segmentId: detail.segment_id, trackId });
+            }}
+          />
+        )}
+        {!detailLoading && !detail && <Empty text="从左侧选择一个连续匹配片段。" />}
+      </section>
+    </main>
+  );
+}
+
+function SegmentItem({
+  segment,
+  active,
+  onClick,
+}: {
+  segment: SegmentSummary;
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button className={`group-item segment-item ${active ? "active" : ""}`} onClick={onClick}>
+      <div className="group-id-row">
+        <span className="mono">{segment.segment_id}</span>
+        {segment.category === "similar" && (
+          <span className="distance">最差 {formatMetric(segment.worst_primary_value ?? undefined)}</span>
+        )}
+      </div>
+      <p>{segment.left_preview}</p>
+      {segment.category === "similar" && segment.right_preview !== segment.left_preview && (
+        <p className="segment-right-preview">↔ {segment.right_preview}</p>
+      )}
+      <div className="group-facts">
+        <span>{segmentKindLabel(segment.unit_kind)}</span>
+        <span>{segment.unit_count} 行</span>
+        <span>{segment.track_count} 条轨道</span>
+        <span>{segment.location_count} 组位置</span>
+        <span>{segment.char_length.toLocaleString()} 字</span>
+      </div>
+    </button>
+  );
+}
+
+function SegmentDetailView({
+  runId,
+  detail,
+  documentLabels,
+  onOpenGroup,
+  onLocationPage,
+  onTrack,
+}: {
+  runId: string;
+  detail: SegmentDetail;
+  documentLabels: Record<string, string>;
+  onOpenGroup: (groupId: string) => void;
+  onLocationPage: (page: number) => void;
+  onTrack: (trackId: string) => void;
+}) {
+  const [locationIndex, setLocationIndex] = useState(0);
+  const [unitIndex, setUnitIndex] = useState(0);
+  const track = detail.active_track;
+  const location = track.locations.items[locationIndex];
+  const locationUnit = location?.units[unitIndex];
+
+  return (
+    <div className="detail-content">
+      <DetailHeader
+        category={detail.category === "exact" ? "Exact 片段" : "Similar 片段"}
+        groupId={detail.segment_id}
+        facts={[
+          segmentKindLabel(detail.unit_kind),
+          `${detail.unit_count} 行`,
+          `${detail.track_count} 条证据轨道`,
+          `${detail.location_count} 组位置`,
+          `${detail.char_length.toLocaleString()} 字`,
+          ...(detail.worst_primary_value === null
+            ? []
+            : [`最差单元距离 ${formatMetric(detail.worst_primary_value)}`]),
+        ]}
+      />
+
+      {detail.track_count > 1 && (
+        <section className="segment-tracks">
+          <h3>直接证据轨道</h3>
+          <div className="segment-track-tabs">
+            {detail.tracks.map((candidate, index) => (
+              <button
+                key={candidate.track_id}
+                className={candidate.track_id === track.track_id ? "active" : ""}
+                onClick={() => onTrack(candidate.track_id)}
+              >
+                <strong>证据 {index + 1}</strong>
+                <span>{candidate.location_count} 组位置</span>
+                {candidate.worst_primary_value !== null && (
+                  <span>最差距离 {formatMetric(candidate.worst_primary_value)}</span>
+                )}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <div className="text-comparison segment-comparison">
+        <SegmentTextPanel
+          title={`左侧 · ${documentLabel(detail.left_document_id, documentLabels)}`}
+          texts={track.units.map((unit) => unit.left_text)}
+          selectedIndex={unitIndex}
+          onSelect={setUnitIndex}
+        />
+        <SegmentTextPanel
+          title={`右侧 · ${documentLabel(detail.right_document_id, documentLabels)}`}
+          texts={track.units.map((unit) => unit.right_text)}
+          selectedIndex={unitIndex}
+          onSelect={setUnitIndex}
+        />
+      </div>
+
+      <section className="segment-evidence">
+        <h3>逐行原始证据</h3>
+        <div className="segment-evidence-list">
+          {track.units.map((unit, index) => (
+            <div
+              key={`${unit.group_id}-${index}`}
+              className={unitIndex === index ? "active" : ""}
+            >
+              <button
+                className="segment-evidence-select"
+                onClick={() => setUnitIndex(index)}
+              >
+                <span>第 {index + 1} 行 · <span className="mono">{unit.group_id}</span></span>
+                <strong>
+                  {detail.category === "exact"
+                    ? "Exact"
+                    : `${metricLabel(unit.primary_metric ?? undefined)} ${formatMetric(unit.primary_value ?? undefined)} / ${formatMetric(unit.threshold ?? undefined)}`}
+                </strong>
+              </button>
+              <button
+                className="segment-group-link"
+                onClick={() => onOpenGroup(unit.group_id)}
+              >
+                打开原始组
+              </button>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="segment-locations">
+        <div className="segment-location-heading">
+          <h3>重复位置</h3>
+          <span>
+            第 {track.locations.page} 页 · 当前轨道共 {track.locations.total} 组
+          </span>
+        </div>
+        <div className="occurrence-tabs">
+          {track.locations.items.map((item, index) => (
+            <button
+              key={item.location_ordinal}
+              className={locationIndex === index ? "active" : ""}
+              onClick={() => setLocationIndex(index)}
+            >
+              位置 {item.location_ordinal}
+            </button>
+          ))}
+        </div>
+        <div className="pagination segment-location-pagination">
+          <button
+            disabled={track.locations.page === 1}
+            onClick={() => onLocationPage(track.locations.page - 1)}
+          >
+            上一页位置
+          </button>
+          <button
+            disabled={!track.locations.has_more}
+            onClick={() => onLocationPage(track.locations.page + 1)}
+          >
+            下一页位置
+          </button>
+        </div>
+      </section>
+
+      {locationUnit && (
+        <div className="context-comparison">
+          <section className="context-column">
+            <h3>当前行左侧原文</h3>
+            <OccurrenceMeta occurrence={locationUnit.left_occurrence} documentLabels={documentLabels} />
+            <ContextPanel runId={runId} occurrence={locationUnit.left_occurrence} />
+          </section>
+          <section className="context-column">
+            <h3>当前行右侧原文</h3>
+            <OccurrenceMeta occurrence={locationUnit.right_occurrence} documentLabels={documentLabels} />
+            <ContextPanel runId={runId} occurrence={locationUnit.right_occurrence} />
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SegmentTextPanel({
+  title,
+  texts,
+  selectedIndex,
+  onSelect,
+}: {
+  title: string;
+  texts: string[];
+  selectedIndex: number;
+  onSelect: (index: number) => void;
+}) {
+  return (
+    <section className="text-panel segment-text-panel">
+      <h3>{title}</h3>
+      <div className="document-text">
+        {texts.map((text, index) => (
+          <button
+            key={`${index}-${text.slice(0, 16)}`}
+            className={selectedIndex === index ? "active" : ""}
+            onClick={() => onSelect(index)}
+          >
+            <span>{index + 1}</span>
+            <span>{text}</span>
+          </button>
+        ))}
+      </div>
+    </section>
   );
 }
 
@@ -903,10 +1553,11 @@ function ContextPanel({ runId, occurrence }: { runId: string; occurrence: Occurr
 }
 
 function DetailHeader({ category, groupId, facts }: { category: string; groupId: string; facts: string[] }) {
+  const categoryClass = category.split(" ", 1)[0].toLowerCase();
   return (
     <header className="detail-header">
       <div>
-        <span className={`category-mark ${category.toLowerCase()}`}>{category}</span>
+        <span className={`category-mark ${categoryClass}`}>{category}</span>
         <h2 className="mono">{groupId}</h2>
       </div>
       <div className="detail-facts">{facts.map((fact) => <span key={fact}>{fact}</span>)}</div>
@@ -984,7 +1635,17 @@ function ErrorPanel({ message, onBack }: { message: string; onBack?: () => void 
 }
 
 function readRouteRoot(): Route {
-  return { runId: null, category: "exact", groupId: null };
+  return { runId: null, category: "exact", groupId: null, view: "groups" };
+}
+
+function supportsSegments(run: RunRecord): boolean {
+  return run.algorithm_id === "structured-simhash" && run.result_schema === 4;
+}
+
+function segmentKindLabel(unitKind: SegmentSummary["unit_kind"]): string {
+  if (unitKind === "table_row") return "同一表格";
+  if (unitKind === "prose") return "连续正文";
+  return "跨类型单项";
 }
 
 const UNKNOWN_DATE = "__unknown_date__";

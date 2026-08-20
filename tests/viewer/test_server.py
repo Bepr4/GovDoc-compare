@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 from govdoc_compare.viewer.catalog import ResultCatalog
 from govdoc_compare.viewer.document_labels import DocumentLabelResolver
 from govdoc_compare.viewer.server import create_server
-from tests.viewer.support import create_completed_run
+from tests.viewer.support import create_completed_run, create_segment_run
 
 
 def test_server_exposes_get_only_api_without_sensitive_manifest_data(tmp_path) -> None:
@@ -132,3 +132,61 @@ def test_server_rejects_invalid_query_and_serves_spa(tmp_path) -> None:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_server_exposes_read_only_segment_page_and_detail(tmp_path) -> None:
+    results = tmp_path / "results"
+    run = create_segment_run(results)
+    database = run / "result.sqlite3"
+    before = hashlib.sha256(database.read_bytes()).hexdigest()
+    static = tmp_path / "dist"
+    static.mkdir()
+    (static / "index.html").write_text("<main>viewer</main>", encoding="utf-8")
+    server = create_server(ResultCatalog(results), static, port=0)
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    run_id = "structured-simhash%3Asegment-run"
+    pair = "left_document_id=d0001&right_document_id=d0002"
+    try:
+        with urlopen(f"{base}/api/runs/{run_id}", timeout=5) as response:
+            overview = json.loads(response.read())
+        assert overview["documents"] == [
+            {"document_id": "d0001", "ordinal": 0},
+            {"document_id": "d0002", "ordinal": 1},
+        ]
+
+        with urlopen(
+            f"{base}/api/runs/{run_id}/segments?category=similar&{pair}"
+            "&page=1&page_size=20&sort=source",
+            timeout=5,
+        ) as response:
+            page = json.loads(response.read())
+        assert page["total"] == 1
+        assert page["items"][0]["unit_count"] == 2
+        assert page["items"][0]["track_count"] == 2
+
+        segment_id = page["items"][0]["segment_id"]
+        with urlopen(
+            f"{base}/api/runs/{run_id}/segments/similar/{segment_id}?{pair}",
+            timeout=5,
+        ) as response:
+            detail = json.loads(response.read())
+        assert detail["active_track"]["locations"]["total"] == 1
+        assert detail["active_track"]["units"][1]["primary_value"] == 8
+        assert detail["active_track"]["locations"]["items"][0]["units"][0][
+            "left_occurrence"
+        ]["source_spans"]
+        other_track_id = detail["tracks"][1]["track_id"]
+        with urlopen(
+            f"{base}/api/runs/{run_id}/segments/similar/{segment_id}?{pair}"
+            f"&track_id={other_track_id}",
+            timeout=5,
+        ) as response:
+            other = json.loads(response.read())
+        assert other["active_track"]["track_id"] == other_track_id
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert hashlib.sha256(database.read_bytes()).hexdigest() == before
