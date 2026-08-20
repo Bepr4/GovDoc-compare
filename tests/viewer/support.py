@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from govdoc_compare.models import EvidenceEdge, SourceSpan
+from govdoc_compare.simhash import compute_simhash_reference, hamming_distance
 from govdoc_compare.storage import ResultStorage
 
 
@@ -149,6 +150,162 @@ def create_completed_run(results_root: Path, run_id: str = "sample-run") -> Path
         ],
         "git": {"commit": "a" * 40, "dirty": False},
         "environment": {"physical_memory_bytes": 12345},
+    }
+    (run_dir / "manifest.json").write_text(
+        json.dumps(manifest, ensure_ascii=False), encoding="utf-8"
+    )
+    return run_dir
+
+
+def create_segment_run(results_root: Path, run_id: str = "segment-run") -> Path:
+    """Create a current schema-v4 SimHash run with two strict sequences."""
+
+    run_dir = results_root / "structured-simhash" / run_id
+    run_dir.mkdir(parents=True)
+    storage = ResultStorage(run_dir / "result.sqlite3")
+    storage.insert_document("d0001", 0, _digest("segment-one"), 400, 400)
+    storage.insert_document("d0002", 1, _digest("segment-two"), 400, 400)
+
+    exact_occurrences: list[tuple[int, tuple[int, int]]] = []
+    for block_index, text in enumerate(("连续相同条款第一行", "连续相同条款第二行")):
+        string_id = storage.intern_string(text, _digest(text))
+        occurrences = (
+            _insert_occurrence(
+                storage,
+                block_id=f"d0001-b{block_index:04d}",
+                document_id="d0001",
+                block_index=block_index,
+                display_string_id=string_id,
+                canonical_string_id=string_id,
+                source_spans=(SourceSpan(block_index * 20, block_index * 20 + len(text)),),
+                raw_markdown=text,
+            ),
+            _insert_occurrence(
+                storage,
+                block_id=f"d0002-b{block_index:04d}",
+                document_id="d0002",
+                block_index=block_index,
+                display_string_id=string_id,
+                canonical_string_id=string_id,
+                source_spans=(SourceSpan(block_index * 20, block_index * 20 + len(text)),),
+                raw_markdown=text,
+            ),
+        )
+        exact_occurrences.append((string_id, occurrences))
+    for index, (string_id, occurrences) in enumerate(exact_occurrences, start=1):
+        storage.insert_exact_group(f"exact-{index:06d}", string_id, occurrences)
+
+    for block_index, (left_text, right_text) in enumerate(
+        (
+            (
+                "这是需要连续展示的近似条款第一行甲",
+                "这是需要连续展示的近似条款第一行乙",
+            ),
+            (
+                "这是需要连续展示的近似条款第二行甲",
+                "这是需要连续展示的近似条款第二行乙",
+            ),
+        ),
+        start=2,
+    ):
+        left_fingerprint = compute_simhash_reference(left_text)
+        right_fingerprint = compute_simhash_reference(right_text)
+        alternate_right_text = right_text.replace("乙", "丙")
+        alternate_right_fingerprint = compute_simhash_reference(alternate_right_text)
+        distance = hamming_distance(left_fingerprint, right_fingerprint)
+        alternate_distance = hamming_distance(
+            left_fingerprint, alternate_right_fingerprint
+        )
+        left_id = storage.intern_string(left_text, _digest(left_text))
+        right_id = storage.intern_string(right_text, _digest(right_text))
+        alternate_right_id = storage.intern_string(
+            alternate_right_text, _digest(alternate_right_text)
+        )
+        _insert_occurrence(
+            storage,
+            block_id=f"d0001-b{block_index:04d}",
+            document_id="d0001",
+            block_index=block_index,
+            display_string_id=left_id,
+            canonical_string_id=left_id,
+            source_spans=(SourceSpan(block_index * 20, block_index * 20 + len(left_text)),),
+            raw_markdown=left_text,
+        )
+        _insert_occurrence(
+            storage,
+            block_id=f"d0002-b{block_index:04d}",
+            document_id="d0002",
+            block_index=block_index,
+            display_string_id=right_id,
+            canonical_string_id=right_id,
+            source_spans=(SourceSpan(block_index * 20, block_index * 20 + len(right_text)),),
+            raw_markdown=right_text,
+        )
+        alternate_block_index = block_index + 2
+        _insert_occurrence(
+            storage,
+            block_id=f"d0002-b{alternate_block_index:04d}",
+            document_id="d0002",
+            block_index=alternate_block_index,
+            display_string_id=alternate_right_id,
+            canonical_string_id=alternate_right_id,
+            source_spans=(
+                SourceSpan(
+                    alternate_block_index * 20,
+                    alternate_block_index * 20 + len(alternate_right_text),
+                ),
+            ),
+            raw_markdown=alternate_right_text,
+        )
+        storage.insert_fingerprint(left_id, left_fingerprint)
+        storage.insert_fingerprint(right_id, right_fingerprint)
+        storage.insert_fingerprint(alternate_right_id, alternate_right_fingerprint)
+        storage.insert_similar_group(
+            group_id=f"similar-{block_index - 1:06d}",
+            representative_string_id=left_id,
+            member_string_ids=(left_id, right_id, alternate_right_id),
+            evidence_edges=(
+                EvidenceEdge(left_id, right_id, distance),
+                EvidenceEdge(left_id, alternate_right_id, alternate_distance),
+            ),
+            threshold=10,
+        )
+
+    storage.prune_ungrouped_items()
+    storage.validate()
+    storage.compact_and_close()
+    manifest = {
+        "schema_version": 2,
+        "case_id": "synthetic-segments",
+        "comparison_id": "cmp-synthetic-segments",
+        "status": "completed",
+        "started_at": "2026-08-19T10:00:00+00:00",
+        "elapsed_seconds": 0.5,
+        "peak_rss_bytes": 2048,
+        "counts": {
+            "documents": 2,
+            "occurrences": 8,
+            "exact_groups": 2,
+            "similar_groups": 2,
+            "permanent_evidence_edges": 2,
+        },
+        "sizes": {"result_bytes": (run_dir / "result.sqlite3").stat().st_size},
+        "config": {
+            "algorithm": {"hamming_threshold": 10, "min_match_chars": 8},
+            "limits": {"timeout_seconds": 300},
+        },
+        "algorithm": {
+            "id": "structured-simhash",
+            "version": "structured-simhash-v1",
+            "result_schema": 4,
+            "components": {},
+            "implementation_sha256": "a" * 64,
+        },
+        "documents": [
+            {"document_id": "d0001", "sha256": _digest("segment-one")},
+            {"document_id": "d0002", "sha256": _digest("segment-two")},
+        ],
+        "git": {"commit": "a" * 40, "dirty": False},
     }
     (run_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False), encoding="utf-8"

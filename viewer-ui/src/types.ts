@@ -54,6 +54,7 @@ export interface Overview {
     git: { commit: string | null; dirty: boolean | null };
   };
   database_counts: Record<string, number>;
+  documents: Array<{ document_id: string; ordinal: number }>;
   document_labels: Record<string, string>;
 }
 
@@ -64,6 +65,29 @@ export type SortKey =
   | "length_desc"
   | "distance_asc"
   | "distance_desc";
+
+export type SegmentSortKey =
+  | "source"
+  | "length_asc"
+  | "length_desc"
+  | "distance_asc"
+  | "distance_desc";
+
+export interface SegmentSummary {
+  segment_id: string;
+  category: Category;
+  unit_kind: "prose" | "table_row" | "mixed";
+  unit_count: number;
+  track_count: number;
+  location_count: number;
+  left_preview: string;
+  right_preview: string;
+  left_char_length: number;
+  right_char_length: number;
+  char_length: number;
+  worst_primary_value: number | null;
+  primary_metric: string | null;
+}
 
 export interface GroupSummary {
   group_id: string;
@@ -189,4 +213,66 @@ export interface ContextResult {
   target_block_indexes?: number[];
   radius: number;
   blocks: ContextBlock[];
+}
+
+export interface SegmentUnit {
+  group_id: string;
+  left_item_id: number;
+  right_item_id: number;
+  left_text: string;
+  right_text: string;
+  left_char_length: number;
+  right_char_length: number;
+  edge_id: number | null;
+  verifier: string | null;
+  primary_metric: string | null;
+  primary_value: number | null;
+  threshold: number | null;
+  score_direction: "lower" | "higher" | null;
+}
+
+export interface SegmentLocationUnit {
+  left_occurrence: Occurrence;
+  right_occurrence: Occurrence;
+}
+
+export interface SegmentLocation {
+  location_ordinal: number;
+  units: SegmentLocationUnit[];
+}
+
+export interface SegmentTrackSummary {
+  track_id: string;
+  unit_count: number;
+  location_count: number;
+  left_preview: string;
+  right_preview: string;
+  left_char_length: number;
+  right_char_length: number;
+  char_length: number;
+  worst_primary_value: number | null;
+  primary_metric: string | null;
+}
+
+export interface SegmentTrackDetail extends SegmentTrackSummary {
+  units: SegmentUnit[];
+  locations: Page<SegmentLocation>;
+}
+
+export interface SegmentDetail {
+  segment_id: string;
+  category: Category;
+  unit_kind: "prose" | "table_row" | "mixed";
+  left_document_id: string;
+  right_document_id: string;
+  unit_count: number;
+  track_count: number;
+  location_count: number;
+  left_char_length: number;
+  right_char_length: number;
+  char_length: number;
+  worst_primary_value: number | null;
+  primary_metric: string | null;
+  tracks: SegmentTrackSummary[];
+  active_track: SegmentTrackDetail;
 }

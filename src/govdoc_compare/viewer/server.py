@@ -8,12 +8,14 @@ import json
 from pathlib import Path
 import socket
 import sqlite3
+from threading import Lock
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from govdoc_compare.viewer.catalog import CatalogError, ResultCatalog
 from govdoc_compare.viewer.document_labels import DocumentLabelResolver
 from govdoc_compare.viewer.queries import ViewerQueries, ViewerQueryError
+from govdoc_compare.viewer.segments import SegmentIndex, SegmentInvariantError
 
 
 _SECURITY_HEADERS = {
@@ -48,7 +50,38 @@ class ViewerHTTPServer(ThreadingHTTPServer):
         self.catalog = catalog
         self.static_root = static_root.resolve(strict=True)
         self.label_resolver = label_resolver
+        self._segment_cache_lock = Lock()
+        self._segment_pair_key: tuple[str, str, str] | None = None
+        self._segment_indexes: dict[str, SegmentIndex] = {}
         super().__init__(server_address, ViewerRequestHandler)
+
+    def segment_index(
+        self,
+        run_id: str,
+        category: str,
+        left_document_id: str,
+        right_document_id: str,
+    ) -> SegmentIndex:
+        """Keep at most one ordered document pair in memory."""
+
+        pair_key = (run_id, left_document_id, right_document_id)
+        with self._segment_cache_lock:
+            if pair_key != self._segment_pair_key:
+                self._segment_pair_key = pair_key
+                self._segment_indexes = {}
+            known = self._segment_indexes.get(category)
+            if known is not None:
+                return known
+            run_dir = self.catalog.resolve_run(run_id)
+            reader = ViewerQueries(run_dir / "result.sqlite3")
+            try:
+                index = reader.build_segment_index(
+                    category, left_document_id, right_document_id
+                )
+            finally:
+                reader.close()
+            self._segment_indexes[category] = index
+            return index
 
 
 class ViewerRequestHandler(BaseHTTPRequestHandler):
@@ -116,6 +149,16 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
                     payload = self._group_page(run_id, query)
                     self._send_json(HTTPStatus.OK, payload, send_body)
                     return
+                if len(segments) == 4 and segments[3] == "segments":
+                    payload = self._segment_page(run_id, query)
+                    self._send_json(HTTPStatus.OK, payload, send_body)
+                    return
+                if len(segments) == 6 and segments[3] == "segments":
+                    payload = self._segment_detail(
+                        run_id, segments[4], segments[5], query
+                    )
+                    self._send_json(HTTPStatus.OK, payload, send_body)
+                    return
                 if len(segments) == 6 and segments[3] == "groups":
                     payload = self._group_detail(
                         run_id, segments[4], segments[5]
@@ -129,7 +172,12 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             self._send_error(HTTPStatus.NOT_FOUND, "接口不存在", send_body)
         except KeyError:
             self._send_error(HTTPStatus.NOT_FOUND, "结果不存在", send_body)
-        except (CatalogError, ViewerQueryError, ValueError) as error:
+        except (
+            CatalogError,
+            SegmentInvariantError,
+            ViewerQueryError,
+            ValueError,
+        ) as error:
             self._send_error(HTTPStatus.BAD_REQUEST, str(error), send_body)
         except (OSError, json.JSONDecodeError, socket.error, sqlite3.Error):
             self._send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "读取结果失败", send_body)
@@ -140,6 +188,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         reader = self._open_queries(run_id)
         try:
             counts = reader.counts()
+            documents = reader.documents()
         finally:
             reader.close()
         document_labels: dict[str, str] = {}
@@ -153,6 +202,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             "comparison_runs": self.server.catalog.comparison_runs(run_id),
             "manifest": manifest,
             "database_counts": counts,
+            "documents": documents,
             "document_labels": document_labels,
         }
 
@@ -180,6 +230,77 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             return reader.fetch_group_detail(category, group_id)
         finally:
             reader.close()
+
+    def _segment_page(
+        self, run_id: str, query: dict[str, list[str]]
+    ) -> dict[str, Any]:
+        self._ensure_segment_support(run_id)
+        category = _query_string(query, "category", "exact")
+        left_document_id = _required_query_string(query, "left_document_id")
+        right_document_id = _required_query_string(query, "right_document_id")
+        page = _query_int(query, "page", 1)
+        page_size = _query_int(query, "page_size", 50)
+        min_length = _query_int(query, "min_length", 0)
+        sort = _query_string(query, "sort", "source")
+        if page < 1 or page_size not in {20, 50, 100}:
+            raise ViewerQueryError("invalid segment page")
+        if min_length < 0:
+            raise ViewerQueryError("invalid segment filter")
+        index = self.server.segment_index(
+            run_id,
+            category,
+            left_document_id,
+            right_document_id,
+        )
+        return index.page(
+            page=page,
+            page_size=page_size,
+            min_length=min_length,
+            sort=sort,
+            preview_chars=320,
+        )
+
+    def _segment_detail(
+        self,
+        run_id: str,
+        category: str,
+        segment_id: str,
+        query: dict[str, list[str]],
+    ) -> dict[str, Any]:
+        self._ensure_segment_support(run_id)
+        left_document_id = _required_query_string(query, "left_document_id")
+        right_document_id = _required_query_string(query, "right_document_id")
+        track_id = _optional_query_string(query, "track_id")
+        location_page = _query_int(query, "location_page", 1)
+        location_page_size = _query_int(query, "location_page_size", 20)
+        if location_page < 1 or location_page_size not in {20, 50, 100}:
+            raise ViewerQueryError("invalid segment location page")
+        index = self.server.segment_index(
+            run_id,
+            category,
+            left_document_id,
+            right_document_id,
+        )
+        segment = index.get(segment_id)
+        detail = segment.detail(
+            left_document_id=left_document_id,
+            right_document_id=right_document_id,
+            track_id=track_id,
+            location_page=location_page,
+            location_page_size=location_page_size,
+        )
+        reader = self._open_queries(run_id)
+        try:
+            return reader.populate_segment_spans(detail)
+        finally:
+            reader.close()
+
+    def _ensure_segment_support(self, run_id: str) -> None:
+        record = self.server.catalog.get_record(run_id)
+        if record.algorithm_id != "structured-simhash" or record.result_schema != 4:
+            raise ViewerQueryError(
+                "display segments require structured-simhash schema 4"
+            )
 
     def _context(
         self, run_id: str, query: dict[str, list[str]]
@@ -303,6 +424,17 @@ def _required_query_string(query: dict[str, list[str]], name: str) -> str:
     values = query.get(name)
     if values is None or len(values) != 1 or not values[0]:
         raise ValueError(f"missing {name}")
+    return values[0]
+
+
+def _optional_query_string(
+    query: dict[str, list[str]], name: str
+) -> str | None:
+    values = query.get(name)
+    if values is None:
+        return None
+    if len(values) != 1 or not values[0]:
+        raise ValueError(f"invalid {name}")
     return values[0]
 
 

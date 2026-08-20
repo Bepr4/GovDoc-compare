@@ -13,6 +13,13 @@ from govdoc_compare.storage import (
     ResultReader,
     metric_label,
 )
+from govdoc_compare.viewer.segments import (
+    DisplayRelation,
+    SegmentIndex,
+    SegmentInvariantError,
+    SegmentOccurrence,
+    build_compressed_segment_index,
+)
 
 
 class ViewerQueryError(ValueError):
@@ -21,6 +28,7 @@ class ViewerQueryError(ValueError):
 
 _PAGE_SIZES = {20, 50, 100}
 _CONTEXT_PREVIEW_CHARS = 4_000
+_MAX_SEGMENT_CHAIN_CELLS = 20_000_000
 
 
 class ViewerQueries:
@@ -69,6 +77,349 @@ class ViewerQueries:
             )
             for table in tables
         }
+
+    def documents(self) -> list[dict[str, Any]]:
+        """Return only stable anonymous document identities."""
+
+        return [
+            dict(row)
+            for row in self.connection.execute(
+                "SELECT document_id, ordinal FROM documents ORDER BY ordinal"
+            ).fetchall()
+        ]
+
+    def build_segment_index(
+        self,
+        category: str,
+        left_document_id: str,
+        right_document_id: str,
+    ) -> SegmentIndex:
+        """Derive strict-adjacency display segments without writing the result."""
+
+        if self.schema_version != 4:
+            raise ViewerQueryError("display segments require result schema 4")
+        if category not in {"exact", "similar"}:
+            raise ViewerQueryError("invalid segment category")
+        if not left_document_id or not right_document_id:
+            raise ViewerQueryError("segment documents are required")
+        if left_document_id == right_document_id:
+            raise ViewerQueryError("segment documents must differ")
+        existing = {
+            str(row[0])
+            for row in self.connection.execute("SELECT document_id FROM documents")
+        }
+        if left_document_id not in existing or right_document_id not in existing:
+            raise ViewerQueryError("segment document does not exist")
+
+        relation_rows = (
+            self._fetch_exact_segment_relations(left_document_id, right_document_id)
+            if category == "exact"
+            else self._fetch_similar_segment_relations(
+                left_document_id, right_document_id
+            )
+        )
+        relations = [
+            self._segment_relation(category, row) for row in relation_rows
+        ]
+        item_ids = {
+            item_id
+            for relation in relations
+            for item_id in (relation.left_item_id, relation.right_item_id)
+        }
+        occurrences = [
+            self._segment_occurrence_row(row)
+            for row in self._fetch_segment_occurrences(
+                item_ids, left_document_id, right_document_id
+            )
+        ]
+        try:
+            return build_compressed_segment_index(
+                relations,
+                occurrences,
+                category=category,  # type: ignore[arg-type]
+                left_document_id=left_document_id,
+                right_document_id=right_document_id,
+                max_chain_cells=_MAX_SEGMENT_CHAIN_CELLS,
+            )
+        except SegmentInvariantError as error:
+            raise ViewerQueryError(str(error)) from error
+
+    def fetch_segment_page(
+        self,
+        category: str,
+        left_document_id: str,
+        right_document_id: str,
+        *,
+        page: int = 1,
+        page_size: int = 50,
+        min_length: int = 0,
+        sort: str = "source",
+    ) -> dict[str, Any]:
+        if page < 1 or page_size not in _PAGE_SIZES:
+            raise ViewerQueryError("invalid segment page")
+        if min_length < 0:
+            raise ViewerQueryError("invalid segment filter")
+        index = self.build_segment_index(
+            category, left_document_id, right_document_id
+        )
+        try:
+            return index.page(
+                page=page,
+                page_size=page_size,
+                min_length=min_length,
+                sort=sort,
+                preview_chars=VIEW_PREVIEW_CHARS,
+            )
+        except SegmentInvariantError as error:
+            raise ViewerQueryError(str(error)) from error
+
+    def fetch_segment_detail(
+        self,
+        category: str,
+        segment_id: str,
+        left_document_id: str,
+        right_document_id: str,
+        *,
+        track_id: str | None = None,
+        location_page: int = 1,
+        location_page_size: int = 20,
+    ) -> dict[str, Any]:
+        if location_page < 1 or location_page_size not in _PAGE_SIZES:
+            raise ViewerQueryError("invalid segment location page")
+        index = self.build_segment_index(
+            category, left_document_id, right_document_id
+        )
+        segment = index.get(segment_id)
+        detail = segment.detail(
+            left_document_id=left_document_id,
+            right_document_id=right_document_id,
+            track_id=track_id,
+            location_page=location_page,
+            location_page_size=location_page_size,
+        )
+        return self.populate_segment_spans(detail)
+
+    def populate_segment_spans(self, detail: dict[str, Any]) -> dict[str, Any]:
+        """Fill only the occurrence spans present on one location page."""
+
+        occurrences = [
+            unit[side]
+            for location in detail["active_track"]["locations"]["items"]
+            for unit in location["units"]
+            for side in ("left_occurrence", "right_occurrence")
+        ]
+        spans = self._fetch_segment_spans(
+            {int(occurrence["occurrence_id"]) for occurrence in occurrences}
+        )
+        for occurrence in occurrences:
+            occurrence["source_spans"] = [
+                {"source_block_id": block_id, "start": start, "end": end}
+                for block_id, start, end in spans.get(
+                    int(occurrence["occurrence_id"]), ()
+                )
+            ]
+        return detail
+
+    def _fetch_exact_segment_relations(
+        self, left_document_id: str, right_document_id: str
+    ) -> Sequence[sqlite3.Row]:
+        return self.connection.execute(
+            """SELECT g.group_id,
+                      i.item_id AS left_item_id,
+                      i.item_id AS right_item_id,
+                      s.text AS left_text,
+                      s.text AS right_text,
+                      s.char_length AS left_char_length,
+                      s.char_length AS right_char_length,
+                      NULL AS edge_id,
+                      NULL AS verifier,
+                      NULL AS primary_metric,
+                      NULL AS primary_value,
+                      NULL AS threshold,
+                      NULL AS score_direction
+               FROM match_groups g
+               JOIN group_members gm ON gm.group_id = g.group_id
+               JOIN match_items i ON i.item_id = gm.item_id
+               JOIN strings s ON s.string_id = i.canonical_string_id
+               WHERE g.category = 'exact'
+                 AND i.item_kind = 'structured_unit'
+                 AND EXISTS (
+                     SELECT 1 FROM occurrences lo
+                     WHERE lo.item_id = i.item_id AND lo.document_id = ?
+                 )
+                 AND EXISTS (
+                     SELECT 1 FROM occurrences ro
+                     WHERE ro.item_id = i.item_id AND ro.document_id = ?
+                 )
+               ORDER BY g.group_id, i.item_id""",
+            (left_document_id, right_document_id),
+        ).fetchall()
+
+    def _fetch_similar_segment_relations(
+        self, left_document_id: str, right_document_id: str
+    ) -> Sequence[sqlite3.Row]:
+        return self.connection.execute(
+            """WITH oriented_edges AS MATERIALIZED (
+                   SELECT g.group_id, e.edge_id, e.verifier, e.primary_metric,
+                          e.primary_value, e.threshold, e.score_direction,
+                          e.left_item_id, e.right_item_id
+                   FROM match_groups g
+                   JOIN group_evidence ge ON ge.group_id = g.group_id
+                   JOIN evidence_edges e ON e.edge_id = ge.edge_id
+                   WHERE g.category = 'similar'
+                     AND e.verifier = 'simhash-v1'
+                     AND e.primary_metric = 'simhash_hamming'
+                   UNION ALL
+                   SELECT g.group_id, e.edge_id, e.verifier, e.primary_metric,
+                          e.primary_value, e.threshold, e.score_direction,
+                          e.right_item_id, e.left_item_id
+                   FROM match_groups g
+                   JOIN group_evidence ge ON ge.group_id = g.group_id
+                   JOIN evidence_edges e ON e.edge_id = ge.edge_id
+                   WHERE g.category = 'similar'
+                     AND e.verifier = 'simhash-v1'
+                     AND e.primary_metric = 'simhash_hamming'
+               )
+               SELECT e.group_id,
+                      e.left_item_id,
+                      e.right_item_id,
+                      ls.text AS left_text,
+                      rs.text AS right_text,
+                      ls.char_length AS left_char_length,
+                      rs.char_length AS right_char_length,
+                      e.edge_id, e.verifier, e.primary_metric,
+                      e.primary_value, e.threshold, e.score_direction
+               FROM oriented_edges e
+               JOIN match_items li ON li.item_id = e.left_item_id
+               JOIN match_items ri ON ri.item_id = e.right_item_id
+               JOIN strings ls ON ls.string_id = li.canonical_string_id
+               JOIN strings rs ON rs.string_id = ri.canonical_string_id
+               WHERE li.item_kind = 'structured_unit'
+                 AND ri.item_kind = 'structured_unit'
+                 AND EXISTS (
+                     SELECT 1 FROM occurrences lo
+                     WHERE lo.item_id = e.left_item_id AND lo.document_id = ?
+                 )
+                 AND EXISTS (
+                     SELECT 1 FROM occurrences ro
+                     WHERE ro.item_id = e.right_item_id AND ro.document_id = ?
+                 )
+               ORDER BY e.group_id, e.edge_id, e.left_item_id, e.right_item_id""",
+            (left_document_id, right_document_id),
+        ).fetchall()
+
+    def _fetch_segment_occurrences(
+        self,
+        item_ids: set[int],
+        left_document_id: str,
+        right_document_id: str,
+    ) -> list[sqlite3.Row]:
+        ordered = sorted(item_ids)
+        rows: list[sqlite3.Row] = []
+        for start in range(0, len(ordered), 800):
+            batch = ordered[start : start + 800]
+            placeholders = ",".join("?" for _ in batch)
+            rows.extend(
+                self.connection.execute(
+                    f"""SELECT o.occurrence_id, o.item_id, o.document_id,
+                               o.block_id, o.block_index, o.source_block_id,
+                               sb.source_block_index, o.source_unit_index,
+                               o.unit_kind
+                        FROM occurrences o
+                        JOIN source_blocks sb
+                          ON sb.source_block_id = o.source_block_id
+                        WHERE o.document_id IN (?, ?)
+                          AND o.item_id IN ({placeholders})
+                        ORDER BY sb.source_block_index, o.source_unit_index,
+                                 o.occurrence_id""",
+                    (left_document_id, right_document_id, *batch),
+                ).fetchall()
+            )
+        return rows
+
+    def _segment_relation(
+        self,
+        category: str,
+        row: sqlite3.Row,
+    ) -> DisplayRelation:
+        return DisplayRelation(
+            category=category,  # type: ignore[arg-type]
+            group_id=str(row["group_id"]),
+            left_item_id=int(row["left_item_id"]),
+            right_item_id=int(row["right_item_id"]),
+            left_text=str(row["left_text"]),
+            right_text=str(row["right_text"]),
+            left_char_length=int(row["left_char_length"]),
+            right_char_length=int(row["right_char_length"]),
+            edge_id=int(row["edge_id"]) if row["edge_id"] is not None else None,
+            verifier=str(row["verifier"]) if row["verifier"] is not None else None,
+            primary_metric=(
+                str(row["primary_metric"])
+                if row["primary_metric"] is not None
+                else None
+            ),
+            primary_value=(
+                float(row["primary_value"])
+                if row["primary_value"] is not None
+                else None
+            ),
+            threshold=(
+                float(row["threshold"]) if row["threshold"] is not None else None
+            ),
+            score_direction=(
+                str(row["score_direction"])
+                if row["score_direction"] is not None
+                else None
+            ),
+        )
+
+    def _segment_occurrence_row(self, row: sqlite3.Row) -> SegmentOccurrence:
+        source_block_id = row["source_block_id"]
+        source_unit_index = row["source_unit_index"]
+        unit_kind = str(row["unit_kind"])
+        if source_block_id is None or source_unit_index is None:
+            raise ViewerQueryError("display occurrence lacks structured provenance")
+        if unit_kind not in {"prose", "table_row"}:
+            raise ViewerQueryError("display occurrence has unsupported unit kind")
+        block_index = row["block_index"]
+        return SegmentOccurrence(
+            occurrence_id=int(row["occurrence_id"]),
+            item_id=int(row["item_id"]),
+            document_id=str(row["document_id"]),
+            block_id=str(row["block_id"]) if row["block_id"] is not None else None,
+            block_index=int(block_index) if block_index is not None else None,
+            source_block_id=str(source_block_id),
+            source_block_index=int(row["source_block_index"]),
+            source_unit_index=int(source_unit_index),
+            unit_kind=unit_kind,  # type: ignore[arg-type]
+        )
+
+    def _fetch_segment_spans(
+        self, occurrence_ids: set[int]
+    ) -> dict[int, tuple[tuple[str, int, int], ...]]:
+        spans: dict[int, list[tuple[str, int, int]]] = {
+            occurrence_id: [] for occurrence_id in occurrence_ids
+        }
+        ordered = sorted(occurrence_ids)
+        for start in range(0, len(ordered), 900):
+            batch = ordered[start : start + 900]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.connection.execute(
+                f"""SELECT occurrence_id, source_block_id, source_start, source_end
+                    FROM occurrence_spans
+                    WHERE occurrence_id IN ({placeholders})
+                    ORDER BY occurrence_id, ordinal""",
+                batch,
+            ).fetchall()
+            for row in rows:
+                spans[int(row["occurrence_id"])].append(
+                    (
+                        str(row["source_block_id"]),
+                        int(row["source_start"]),
+                        int(row["source_end"]),
+                    )
+                )
+        return {key: tuple(value) for key, value in spans.items()}
 
     def fetch_group_page(
         self,

@@ -63,6 +63,10 @@ function overviewPayload(overrides: Record<string, unknown> = {}) {
       similar_groups: 1,
       evidence_edges: 1,
     },
+    documents: [
+      { document_id: "d0001", ordinal: 0 },
+      { document_id: "d0002", ordinal: 1 },
+    ],
     document_labels: {
       d0001: "真实文档甲.md",
       d0002: "真实文档乙.md",
@@ -83,6 +87,192 @@ describe("result viewer", () => {
         }
         if (url === "/api/runs/sample-run") {
           return json(overviewPayload());
+        }
+        if (url.includes("/segments?") && url.includes("category=exact")) {
+          return json({
+            category: "exact",
+            left_document_id: "d0001",
+            right_document_id: "d0002",
+            page: 1,
+            page_size: 20,
+            total: 1,
+            has_more: false,
+            items: [{
+              segment_id: "exact-segment-1",
+              category: "exact",
+              unit_kind: "prose",
+              unit_count: 2,
+              track_count: 1,
+              location_count: 1,
+              left_preview: "共同条款第一行\n共同条款第二行",
+              right_preview: "共同条款第一行\n共同条款第二行",
+              left_char_length: 14,
+              right_char_length: 14,
+              char_length: 14,
+              worst_primary_value: null,
+              primary_metric: null,
+            }],
+          });
+        }
+        if (url.includes("/segments?") && url.includes("category=similar")) {
+          return json({
+            category: "similar",
+            left_document_id: "d0001",
+            right_document_id: "d0002",
+            page: 1,
+            page_size: 20,
+            total: 1,
+            has_more: false,
+            items: [{
+              segment_id: "similar-segment-1",
+              category: "similar",
+              unit_kind: "table_row",
+              unit_count: 2,
+              track_count: 2,
+              location_count: 2,
+              left_preview: "近似表格第一行甲\n近似表格第二行甲",
+              right_preview: "近似表格第一行乙\n近似表格第二行乙",
+              left_char_length: 16,
+              right_char_length: 16,
+              char_length: 16,
+              worst_primary_value: 8,
+              primary_metric: "simhash_hamming",
+            }],
+          });
+        }
+        if (url.includes("/segments/exact/exact-segment-1?")) {
+          const occurrence = (document_id: string, occurrence_id: number, block_index: number) => ({
+            occurrence_id,
+            item_id: block_index + 1,
+            block_id: `${document_id}-b${block_index}`,
+            document_id,
+            block_index,
+            source_block_id: `${document_id}-source-${block_index}`,
+            source_block_index: block_index,
+            source_unit_index: 0,
+            unit_kind: "prose",
+            source_spans: [{ source_block_id: `${document_id}-source-${block_index}`, start: 0, end: 7 }],
+          });
+          const units = [
+            { group_id: "exact-000001", left_item_id: 1, right_item_id: 1, left_text: "共同条款第一行", right_text: "共同条款第一行", left_char_length: 7, right_char_length: 7, edge_id: null, verifier: null, primary_metric: null, primary_value: null, threshold: null, score_direction: null },
+            { group_id: "exact-000002", left_item_id: 2, right_item_id: 2, left_text: "共同条款第二行", right_text: "共同条款第二行", left_char_length: 7, right_char_length: 7, edge_id: null, verifier: null, primary_metric: null, primary_value: null, threshold: null, score_direction: null },
+          ];
+          const locations = {
+            page: 1,
+            page_size: 20,
+            total: 1,
+            has_more: false,
+            items: [{
+              location_ordinal: 1,
+              units: [
+                { left_occurrence: occurrence("d0001", 1, 0), right_occurrence: occurrence("d0002", 2, 0) },
+                { left_occurrence: occurrence("d0001", 3, 1), right_occurrence: occurrence("d0002", 4, 1) },
+              ],
+            }],
+          };
+          const track = {
+            track_id: "exact-track-1",
+            unit_count: 2,
+            location_count: 1,
+            left_preview: "共同条款第一行\n共同条款第二行",
+            right_preview: "共同条款第一行\n共同条款第二行",
+            left_char_length: 14,
+            right_char_length: 14,
+            char_length: 14,
+            worst_primary_value: null,
+            primary_metric: null,
+          };
+          return json({
+            segment_id: "exact-segment-1",
+            category: "exact",
+            unit_kind: "prose",
+            left_document_id: "d0001",
+            right_document_id: "d0002",
+            unit_count: 2,
+            track_count: 1,
+            location_count: 1,
+            left_char_length: 14,
+            right_char_length: 14,
+            char_length: 14,
+            worst_primary_value: null,
+            primary_metric: null,
+            tracks: [track],
+            active_track: { ...track, units, locations },
+          });
+        }
+        if (url.includes("/segments/similar/similar-segment-1?")) {
+          const occurrence = (document_id: string, occurrence_id: number, source_unit_index: number) => ({
+            occurrence_id,
+            item_id: occurrence_id,
+            block_id: `${document_id}-m${source_unit_index}`,
+            document_id,
+            block_index: source_unit_index,
+            source_block_id: `${document_id}-table`,
+            source_block_index: 4,
+            source_unit_index,
+            unit_kind: "table_row",
+            source_spans: [{ source_block_id: `${document_id}-table`, start: source_unit_index * 10, end: source_unit_index * 10 + 8 }],
+          });
+          const firstUnits = [
+            { group_id: "similar-000001", left_item_id: 10, right_item_id: 11, left_text: "近似表格第一行甲", right_text: "近似表格第一行乙", left_char_length: 8, right_char_length: 8, edge_id: 1, verifier: "simhash-v1", primary_metric: "simhash_hamming", primary_value: 2, threshold: 10, score_direction: "lower" },
+            { group_id: "similar-000002", left_item_id: 12, right_item_id: 13, left_text: "近似表格第二行甲", right_text: "近似表格第二行乙", left_char_length: 8, right_char_length: 8, edge_id: 2, verifier: "simhash-v1", primary_metric: "simhash_hamming", primary_value: 8, threshold: 10, score_direction: "lower" },
+          ];
+          const secondUnits = [
+            { ...firstUnits[0], right_item_id: 21, right_text: "近似表格第一行丙", edge_id: 3, primary_value: 3 },
+            { ...firstUnits[1], right_item_id: 23, right_text: "近似表格第二行丙", edge_id: 4, primary_value: 4 },
+          ];
+          const firstTrack = {
+            track_id: "similar-track-1",
+            unit_count: 2,
+            location_count: 1,
+            left_preview: "近似表格第一行甲\n近似表格第二行甲",
+            right_preview: "近似表格第一行乙\n近似表格第二行乙",
+            left_char_length: 16,
+            right_char_length: 16,
+            char_length: 16,
+            worst_primary_value: 8,
+            primary_metric: "simhash_hamming",
+          };
+          const secondTrack = {
+            ...firstTrack,
+            track_id: "similar-track-2",
+            right_preview: "近似表格第一行丙\n近似表格第二行丙",
+            worst_primary_value: 4,
+          };
+          const useSecondTrack = url.includes("track_id=similar-track-2");
+          const activeTrack = useSecondTrack ? secondTrack : firstTrack;
+          const activeUnits = useSecondTrack ? secondUnits : firstUnits;
+          const rightOccurrenceOffset = useSecondTrack ? 10 : 0;
+          const locations = {
+            page: 1,
+            page_size: 20,
+            total: 1,
+            has_more: false,
+            items: [{
+              location_ordinal: 1,
+              units: [
+                { left_occurrence: occurrence("d0001", 10, 0), right_occurrence: occurrence("d0002", 11 + rightOccurrenceOffset, 0) },
+                { left_occurrence: occurrence("d0001", 12, 1), right_occurrence: occurrence("d0002", 13 + rightOccurrenceOffset, 1) },
+              ],
+            }],
+          };
+          return json({
+            segment_id: "similar-segment-1",
+            category: "similar",
+            unit_kind: "table_row",
+            left_document_id: "d0001",
+            right_document_id: "d0002",
+            unit_count: 2,
+            track_count: 2,
+            location_count: 2,
+            left_char_length: 16,
+            right_char_length: 16,
+            char_length: 16,
+            worst_primary_value: 8,
+            primary_metric: "simhash_hamming",
+            tracks: [firstTrack, secondTrack],
+            active_track: { ...activeTrack, units: activeUnits, locations },
+          });
         }
         if (url.includes("/groups?") && url.includes("category=exact")) {
           return json({
@@ -197,21 +387,49 @@ describe("result viewer", () => {
     vi.unstubAllGlobals();
   });
 
-  it("opens a run and renders exact text with context", async () => {
+  it("opens a SimHash run in merged exact segment view", async () => {
     const user = userEvent.setup();
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "synthetic-viewer" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: /查看这个结果/ }));
 
-    expect(await screen.findByRole("heading", { name: "exact-000001" })).toBeVisible();
-    expect(await screen.findByText("规范化后相同文本")).toBeVisible();
-    expect(screen.getByText("共同条款", { selector: ".document-text" })).toBeVisible();
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(
+      "/api/runs/sample-run",
+      expect.any(Object),
+    ));
+    expect(await screen.findByRole("heading", { name: "exact-segment-1" })).toBeVisible();
+    expect(screen.getAllByText(/Exact 片段/)).toHaveLength(2);
+    expect(screen.getAllByText("共同条款第一行")).toHaveLength(2);
+    expect(screen.getAllByText("共同条款第二行")).toHaveLength(2);
     expect(await screen.findByText("d0001 的目标上下文")).toBeVisible();
-    await user.click(
-      screen.getByRole("button", { name: "真实文档乙.md（d0002） · block 0" }),
-    );
     expect(await screen.findByText("d0002 的目标上下文")).toBeVisible();
+  });
+
+  it("shows adjacent Similar rows in one frame with per-row distances", async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      {},
+      "",
+      "/runs/sample-run/similar?view=segments&left_document_id=d0001&right_document_id=d0002",
+    );
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "similar-segment-1" })).toBeVisible();
+    expect(screen.getByText("近似表格第一行甲")).toBeVisible();
+    expect(screen.getByText("近似表格第二行乙")).toBeVisible();
+    expect(screen.getByText("最差单元距离 8")).toBeVisible();
+    expect(screen.getByText("SimHash Hamming 2 / 10")).toBeVisible();
+    expect(screen.getByText("SimHash Hamming 8 / 10")).toBeVisible();
+    expect(screen.getByText("2 条证据轨道")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: /^证据 2 / }));
+    expect(await screen.findByText("近似表格第一行丙")).toBeVisible();
+    expect(screen.getByText("SimHash Hamming 4 / 10")).toBeVisible();
+    await waitFor(() => expect(fetch).toHaveBeenCalledWith(
+      expect.stringContaining("track_id=similar-track-2"),
+      expect.any(Object),
+    ));
+    expect(screen.getByRole("button", { name: /Similar 片段 1/ })).toBeVisible();
   });
 
   it("switches to similar evidence and keeps filters in GET query", async () => {

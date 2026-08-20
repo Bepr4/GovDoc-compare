@@ -40,6 +40,14 @@
   alignment diff 和跨块文档上下文；只有 comparison/case/文档摘要集合一致的运行才允许一键切换；
   可选真实测试集根目录后，以摘要精确匹配并显示输入 Markdown 文件名；前端不接触文件系统，查看器不写回结果，
   也不承担人工标注或产品前端职责；
+- 当前 schema v4 `structured-simhash` 还可先固定左右文档，把两侧严格相邻、同类型的行级关系组织为展示片段；
+  外层按有序 group ID 序列归并，不同 direct edge 序列作为可切换证据轨道，重复来源位置在轨道内分页。
+  `004-2` 的只读复核得到 192 个 Exact 外框和 104 个 Similar 外框；923/181 条原子关系均无丢失、无重复，
+  结果库摘要不变。位置派生随后改为只读 unique occurrence 和 direct relation，550 万乘积格不再物化；
+  `001-2` Exact 现可在约 8.38 秒、54 MB 峰值 RSS 下形成 1,836 个外框。七用例 Exact 外框净减少 20.6%，
+  Similar 净减少 7.4%；但 `005-3` Similar 因同一 group 进入多个不同最大序列而增加 14.4%。该变化不改变
+  算法 group、证据或匹配质量；537 个旧实现可派生的文档对类别逐页 JSON 等价，详细匿名证据见
+  `research-wiki/reference/simhash-lazy-location-derivation-2026-08-19.md`；
 - Python 合成/契约测试、前端组件测试和生产构建通过；2026-08-16 使用指南中的固定参数完成七个真实用例、
   两套算法各一次的首轮工程实验：`structured-simhash` 首轮成功 4/7，另 3 次因 v4 删除后遗留的 SQLite
   空闲页被计入结果字节预算而失败；发布前压实数据库后，三个失败用例按相同参数和预算重跑均成功；
