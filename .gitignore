@@ -29,6 +29,11 @@ viewer-ui/vite.config.d.ts
 # 测试集软链或拷贝一律忽略
 gov_test_data/
 
+# 本地对话与算法讲解归档
+research-wiki/scratch/algorithm-explainer-archive.md
+research-wiki/scratch/algorithm-selection-group-meeting-report.md
+research-wiki/scratch/dialog-transcript-archive.md
+
 # 大文件兜底
 *.json
 !research/**/*.json
