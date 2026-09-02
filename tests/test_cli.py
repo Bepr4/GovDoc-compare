@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +31,8 @@ def _arguments(tmp_path) -> list[str]:
         "structured-simhash",
         "--comparison-id",
         "cmp-synthetic-2",
+        "--preprocessing-profile",
+        "none",
         "--input",
         f"d0001={tmp_path / 'first.md'}",
         "--input",
@@ -61,7 +64,96 @@ def test_cli_prints_safe_completion_summary(tmp_path, monkeypatch, capsys) -> No
         "status": "completed",
         "output": str(output),
         "counts": {"documents": 2},
+        "preprocessing_profile": "none",
     }
+
+
+def test_cli_prepare_prints_bundle_identity(tmp_path, monkeypatch, capsys) -> None:
+    bundle_path = tmp_path / "experiments" / "prepared" / "govdoc-v1" / "case" / ("a" * 64)
+    bundle = SimpleNamespace(
+        case_id="synthetic-2",
+        profile_id="govdoc-v1",
+        bundle_id="a" * 64,
+        path=bundle_path,
+        reused=False,
+        documents=(object(), object()),
+        prepare_elapsed_seconds=1.25,
+    )
+    monkeypatch.setattr("govdoc_compare.cli.prepare_documents", lambda *args, **kwargs: bundle)
+
+    exit_code = main(
+        [
+            "prepare",
+            "--case-id",
+            "synthetic-2",
+            "--preprocessing-profile",
+            "govdoc-v1",
+            "--input",
+            f"d0001={tmp_path / 'first.md'}",
+            "--input",
+            f"d0002={tmp_path / 'second.md'}",
+        ]
+    )
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "case_id": "synthetic-2",
+        "preprocessing_profile": "govdoc-v1",
+        "bundle_id": "a" * 64,
+        "bundle_path": str(bundle_path),
+        "status": "completed",
+        "document_count": 2,
+        "prepare_elapsed_seconds": 1.25,
+    }
+
+
+def test_cli_run_accepts_bundle_id_without_raw_inputs(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    arguments = _arguments(tmp_path)
+    while "--input" in arguments:
+        index = arguments.index("--input")
+        del arguments[index : index + 2]
+    arguments[arguments.index("none")] = "govdoc-v1"
+    arguments.extend(["--prepared-bundle", "a" * 64])
+    output = Path(arguments[arguments.index("--output") + 1])
+    bundle = SimpleNamespace(bundle_id="a" * 64)
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        "govdoc_compare.cli.load_prepared_bundle", lambda **kwargs: bundle
+    )
+
+    def complete(documents, *args, **kwargs):
+        captured["documents"] = documents
+        captured.update(kwargs)
+        return RunSummary("synthetic-2", output, "completed", {"documents": 2})
+
+    monkeypatch.setattr("govdoc_compare.cli.run_compare", complete)
+
+    assert main(arguments) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert captured["documents"] is None
+    assert captured["prepared_bundle"] is bundle
+    assert captured["preprocessing_profile"] == "govdoc-v1"
+    assert payload["prepared_bundle_id"] == "a" * 64
+
+
+@pytest.mark.parametrize(
+    ("profile", "extra"),
+    (
+        ("none", ("--prepared-bundle", "a" * 64)),
+        ("govdoc-v1", ("--prepared-bundle", "a" * 64)),
+    ),
+)
+def test_cli_rejects_mixed_preprocessing_inputs(
+    tmp_path, capsys, profile: str, extra: tuple[str, str]
+) -> None:
+    arguments = _arguments(tmp_path)
+    arguments[arguments.index("none")] = profile
+    arguments.extend(extra)
+
+    assert main(arguments) == 2
+    assert "rejects" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -101,6 +193,8 @@ def test_cli_rejects_malformed_document_mapping(capsys) -> None:
             "structured-simhash",
             "--comparison-id",
             "cmp-synthetic-2",
+            "--preprocessing-profile",
+            "none",
             "--input",
             "missing-separator",
             "--output",
@@ -119,6 +213,8 @@ def test_cli_requires_algorithm_and_comparison_id(tmp_path, capsys) -> None:
                 "run",
                 "--case-id",
                 "synthetic-2",
+                "--preprocessing-profile",
+                "none",
                 "--input",
                 f"d0001={tmp_path / 'first.md'}",
                 "--output",

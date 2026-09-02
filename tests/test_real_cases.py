@@ -45,6 +45,7 @@ def test_real_case_invariants_and_budgets(case_id: str) -> None:
             comparison_id=f"pytest-{case_id}-{uuid.uuid4().hex[:12]}",
             limits=RunLimits(),
             algorithm=StructuredSimHashConfig(),
+            preprocessing_profile="none",
         )
         manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
         assert summary.status == "completed"

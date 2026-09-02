@@ -1,6 +1,6 @@
 # 三套文书匹配算法怎样共存
 
-> **更新触发点。** 修改结构预处理、任一算法的匹配语义、分组、schema v4/v5、运行目录、预算执行机制或
+> **更新触发点。** 修改 mdpolish profile、结构预处理、任一算法的匹配语义、分组、schema v4/v5/v6、运行目录、预算执行机制或
 > 性能诊断口径时，
 > 必须在同一变更中更新本文；参数和表结构以代码与测试为权威。
 
@@ -15,13 +15,17 @@ local-reuse。融合只发生在结果库中，两种 metric 不会被伪装成�
 `../design/0014-hybrid-table-prose-algorithm.md`。SimHash 查看器的严格相邻展示规则见
 `../design/0015-simhash-adjacent-display-segments.md`、
 `../design/0016-simhash-group-sequence-evidence-tracks.md` 和
-`../design/0017-simhash-segment-type-boundary-correction.md`。
+`../design/0017-simhash-segment-type-boundary-correction.md`。case 级清洗、bundle 复用和原文位置映射见
+`../design/0020-integrate-mdpolish-govdoc-preprocessing.md`。
 
 ## 1. 共同外壳和分叉位置
 
 ```mermaid
 flowchart LR
-    A[只读 Markdown] --> B[结构识别]
+    A[只读 Markdown] --> P{preprocessing profile}
+    P -->|none| B[结构识别]
+    P -->|govdoc-v1，仅一次| Q[不可变 prepared bundle]
+    Q --> B
     B --> C[source blocks]
     B --> D[正文 / 表格行 match units]
     D --> E{显式算法}
@@ -31,10 +35,10 @@ flowchart LR
     G --> H[位置链 + 有界局部对齐]
     F --> I[代表中心分组]
     H --> I
-    L --> M[schema v5 SQLite]
-    C --> J[schema v4 / v5 SQLite]
+    L --> M[schema v5 / v6 SQLite]
+    C --> J[schema v4 / v5 / v6 SQLite]
     I --> J
-    M --> K[v1-v5 只读查看器]
+    M --> K[v1-v6 只读查看器]
     J --> K
 ```
 
@@ -45,6 +49,23 @@ flowchart LR
 保存路径、文本、单条 seed、chain 或 alignment 窗口。
 
 ## 2. 共用结构预处理
+
+Compare 入口必须显式选择 profile：
+
+- `none` 直接读取只读 Markdown，用于复现清洗迁移前的结果；
+- `govdoc-v1` 先对一个完整 case 运行一次 mdpolish 0.7.0，原子发布内容寻址的 prepared bundle，之后所有算法和重复轮次只读同一 bundle，不再运行 Modifier。
+
+`govdoc-v1` 的固定顺序是 M05 → M17(v2) → M18c(v2) → M18b(v2) → M18a(v2) → M18d → M11 → M19 → M07。
+bundle ID 同时绑定 case、原文摘要、profile、Modifier 身份和本仓清洗实现；已有 bundle 只有在 manifest、清洗后文件、
+SQLite provenance 和源码身份全部验证通过后才可复用。清洗后的完整 Markdown 每份只在 bundle 中保存一次，
+bundle 位于 `experiments/prepared/govdoc-v1/`，被 Git 忽略且不自动删除。
+
+每份清洗文档同时保存紧凑 source map。删除型 Modifier 会在原文坐标中留下缺口；M19/M07 只允许把 `\\x`
+还原成 `x`，映射到原反斜杠后的字符。schema v6 中算法位置以清洗后 Markdown 为主坐标，并提供一个或多个原文
+区间；查看器显示“清洗后 → 原文”，不会把两套坐标混成一个 `start/end`。
+
+prepared bundle 之后仍执行原有的结构识别和算法内规范化。两者职责不同：mdpolish 删除已批准的文档污染，
+下面这层负责把输入解释为 Compare 的正文、表格和上下文结构。
 
 普通 Markdown 仍按空行形成 source block。HTML 表格和 Markdown 管道表格识别为硬边界；边界可确定的残缺
 HTML 表格先恢复行结构，无法确定归属的表格内容不参与匹配。页码、版式噪声、非正文和解析失败块只保留为
@@ -193,7 +214,7 @@ alignment ops。manifest 同时保存分支计数、总计数以及 `table_*`、
 会保留大量表格模板相似关系，是否有复核价值必须另做标注，不能由组数判断。完整匿名证据见
 `../reference/hybrid-table-prose-real-cases-2026-08-19.md`。
 
-## 6. schema v4/v5 和分组不变量
+## 6. schema v4/v5/v6 和分组不变量
 
 v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 unit 和变长局部区间。
 `match_groups/group_members` 表达 exact 或 similar；`evidence_edges/edge_metrics/group_evidence` 表达带方向的
@@ -212,12 +233,18 @@ v4 用共同的 `match_items → occurrences → occurrence_spans` 表达完整 
 v5 还强制组和证据边两端 item kind 一致：structured item 只能来自已识别表格行，aligned item 的全部 spans
 只能来自 prose；SimHash edge 不能有 alignment ops，local edge 必须有完整 alignment ops。
 
+上面的 v4/v5 规则只适用于 `preprocessing_profile=none`。三种算法消费 `govdoc-v1` bundle 时都写 schema v6：
+算法证据结构沿用各自的 v4/v5 语义，另外保存唯一 preprocessing identity、当前 case 的文档身份、九个
+Modifier 的顺序与计数，以及清洗后区间到原文区间的映射。manifest 对每份文档显式区分 `original_*` 和
+`prepared_*` 字段，不再用含义不清的 `sha256`。
+
 删除未成组 item 后，writer 先截断 WAL、切回 DELETE journal，再执行 `VACUUM` 压实主库。有限结果字节预算只读取
 压实后的最终 `result.sqlite3` 物理大小，不能把 SQLite freelist 中已删除记录占用的空闲页算成规范结果。
 design `0012` 允许研究命令显式把 `timeout_seconds` 和 `max_result_bytes` 设为 `null`；此时仍然压实、校验并记录
 实际结果字节，只跳过对应预算失败。该能力不改变默认的 300 秒和动态/100 MiB 结果包络。
 
-历史 v1-v4 数据不迁移。查看器保留显式 legacy reader、v4 reader 和 v5 reader；未知 v6 仍拒绝。
+历史 v1-v5 数据不迁移。查看器保留显式 legacy、v4、v5 和 v6 reader；v6 缺少完整 preprocessing provenance
+会被拒绝，未知 v7 也拒绝。
 
 ## 7. 运行身份和适用边界
 
@@ -230,8 +257,8 @@ experiments/results/
 └── hybrid-table-prose/<run>/
 ```
 
-同一输入的 sibling 运行共享匿名 `comparison_id`。查看器只有在 comparison ID、case ID 和文档摘要集合都一致
-时才提供算法切换，不按文件名或时间猜测。
+同一输入的 sibling 运行共享匿名 `comparison_id`。查看器只有在 comparison ID、case ID、文档摘要集合、
+preprocessing profile 和 bundle ID 都一致时才提供算法切换；原文运行和清洗运行不会误连，不按文件名或时间猜测。
 
 三条路线当前都只是研究候选。SimHash 适合完整结构单元的相似关系；局部复用适合跨段落复制、局部增删改的
 证据定位。Winnowing 不保证召回深度改写、密集 OCR 错误或完全 common-seed 区间。未完成律师双轴标注前，

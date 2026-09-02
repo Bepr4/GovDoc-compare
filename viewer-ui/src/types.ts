@@ -5,6 +5,8 @@ export interface RunRecord {
   case_id: string | null;
   comparison_id: string | null;
   algorithm_id: "structured-simhash" | "local-reuse" | "hybrid-table-prose" | null;
+  preprocessing_profile?: "none" | "govdoc-v1" | null;
+  prepared_bundle_id?: string | null;
   result_schema: number | null;
   started_at: string | null;
   document_count: number | null;
@@ -50,6 +52,10 @@ export interface Overview {
       id: string;
       version: string | null;
       result_schema: number | null;
+    };
+    preprocessing?: {
+      profile_id: "none" | "govdoc-v1";
+      bundle_id: string | null;
     };
     git: { commit: string | null; dirty: boolean | null };
   };
@@ -106,8 +112,12 @@ export interface GroupSummary {
 
 export interface SourceSpan {
   source_block_id?: string;
-  start: number;
-  end: number;
+  start?: number;
+  end?: number;
+  coordinate_space?: "prepared";
+  prepared_start?: number;
+  prepared_end?: number;
+  original_spans?: Array<{ start: number; end: number }>;
 }
 
 export interface Occurrence {

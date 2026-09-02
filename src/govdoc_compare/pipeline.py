@@ -37,6 +37,7 @@ from govdoc_compare.config import (
     LocalReuseConfig,
     RunLimits,
     StructuredSimHashConfig,
+    PreprocessingProfile,
 )
 from govdoc_compare.edge_spool import EdgeSpool
 from govdoc_compare.errors import (
@@ -61,12 +62,14 @@ from govdoc_compare.models import (
 from govdoc_compare.simhash import TokenHashCache, compute_simhash
 from govdoc_compare.storage import (
     HYBRID_SCHEMA_VERSION,
+    PREPROCESSING_SCHEMA_VERSION,
     VIEW_PREVIEW_CHARS,
     ResultReader,
     ResultStorage,
     SCHEMA_VERSION,
     alignment_record,
 )
+from govdoc_compare.preprocessing.bundle import PreparedBundle, load_prepared_bundle
 from govdoc_compare.structured_text import parse_structured_blocks
 from govdoc_compare.telemetry import Telemetry
 from govdoc_compare.validation import (
@@ -129,13 +132,15 @@ class _BranchTelemetry:
 
 
 def run_compare(
-    documents: Sequence[InputDocument],
+    documents: Sequence[InputDocument] | None,
     output_dir: Path,
     *,
     case_id: str,
     comparison_id: str,
     limits: RunLimits,
     algorithm: AlgorithmConfig,
+    preprocessing_profile: PreprocessingProfile,
+    prepared_bundle: PreparedBundle | None = None,
 ) -> RunSummary:
     """Run exactly one explicitly selected algorithm and publish atomically."""
 
@@ -150,6 +155,25 @@ def run_compare(
         raise InvalidInputError("comparison_id is invalid")
     if algorithm.algorithm_id not in _ALGORITHMS:
         raise InvalidInputError("algorithm_id is invalid")
+    selected_documents: Sequence[InputDocument]
+    validated_bundle: PreparedBundle | None = None
+    if preprocessing_profile == "none":
+        if documents is None or prepared_bundle is not None:
+            raise InvalidInputError("none preprocessing requires raw inputs only")
+        selected_documents = documents
+    elif preprocessing_profile == "govdoc-v1":
+        if documents is not None or prepared_bundle is None:
+            raise InvalidInputError("govdoc-v1 preprocessing requires one bundle only")
+        if prepared_bundle.case_id != case_id:
+            raise InvalidInputError("prepared bundle case_id does not match the run")
+        validated_bundle = load_prepared_bundle(
+            case_id=case_id,
+            bundle_id=prepared_bundle.bundle_id,
+            repository_root=_repository_root(),
+        )
+        selected_documents = validated_bundle.input_documents()
+    else:
+        raise InvalidInputError("preprocessing_profile is invalid")
 
     config = algorithm
     paths = _prepare_paths(output_dir, config.algorithm_id)
@@ -177,18 +201,27 @@ def run_compare(
             tempfile.mkdtemp(prefix="compare-", dir=paths.temporary_root)
         )
         result_path = staging / "result.sqlite3"
-        result_schema = (
-            HYBRID_SCHEMA_VERSION
-            if isinstance(config, HybridTableProseConfig)
-            else SCHEMA_VERSION
-        )
+        if validated_bundle is not None:
+            result_schema = PREPROCESSING_SCHEMA_VERSION
+        else:
+            result_schema = (
+                HYBRID_SCHEMA_VERSION
+                if isinstance(config, HybridTableProseConfig)
+                else SCHEMA_VERSION
+            )
         storage = ResultStorage(result_path, schema_version=result_schema)
 
         telemetry.enter("ingesting")
         ingest = _ingest_documents(
-            documents, config, limits, storage, telemetry, paths
+            selected_documents, config, limits, storage, telemetry, paths
         )
-        document_manifest = ingest.manifest_documents
+        if validated_bundle is not None:
+            storage.insert_preprocessing_bundle(validated_bundle)
+            document_manifest = _prepared_document_manifest(
+                ingest.manifest_documents, validated_bundle
+            )
+        else:
+            document_manifest = ingest.manifest_documents
         storage.commit()
 
         telemetry.enter("matching")
@@ -302,9 +335,12 @@ def run_compare(
         storage = None
 
         result_bytes = result_path.stat().st_size
-        result_budget = _result_byte_budget(
-            ingest.total_input_bytes, limits.max_result_bytes
+        budget_input_bytes = (
+            sum(item.original_byte_size for item in validated_bundle.documents)
+            if validated_bundle is not None
+            else ingest.total_input_bytes
         )
+        result_budget = _result_byte_budget(budget_input_bytes, limits.max_result_bytes)
         telemetry.set_size("result_bytes", result_bytes)
         if result_budget is not None:
             telemetry.set_size("result_budget_bytes", result_budget)
@@ -322,7 +358,9 @@ def run_compare(
         _check_peak_memory()
 
         telemetry.finish()
-        algorithms = _algorithm_manifest(config, paths.repository_root)
+        algorithms = _algorithm_manifest(
+            config, paths.repository_root, result_schema=result_schema
+        )
         manifest = telemetry.manifest(
             repository_root=paths.repository_root,
             documents=document_manifest,
@@ -330,6 +368,8 @@ def run_compare(
             cache=cache_info,
             status="completed",
         )
+        if validated_bundle is not None:
+            manifest["preprocessing"] = _preprocessing_manifest(validated_bundle)
         _write_json(staging / "manifest.json", manifest)
         _write_json(
             staging / "summary.json",
@@ -347,6 +387,14 @@ def run_compare(
                 "elapsed_seconds": telemetry.elapsed(),
                 "peak_rss_bytes": manifest["peak_rss_bytes"],
                 "sizes": telemetry.sizes,
+                **(
+                    {
+                        "preprocessing_profile": validated_bundle.profile_id,
+                        "prepared_bundle_id": validated_bundle.bundle_id,
+                    }
+                    if validated_bundle is not None
+                    else {"preprocessing_profile": "none"}
+                ),
             },
         )
         if paths.output_dir.exists() or paths.output_dir.is_symlink():
@@ -868,10 +916,13 @@ def _ingest_documents(
 
 
 def _algorithm_manifest(
-    config: AlgorithmConfig, repository_root: Path
+    config: AlgorithmConfig,
+    repository_root: Path,
+    *,
+    result_schema: int | None = None,
 ) -> dict[str, Any]:
     components: dict[str, str] = {"normalizer": NORMALIZER_VERSION}
-    result_schema = SCHEMA_VERSION
+    inferred_schema = SCHEMA_VERSION
     if isinstance(config, StructuredSimHashConfig):
         version = STRUCTURED_SIMHASH_VERSION
         components.update(
@@ -894,7 +945,7 @@ def _algorithm_manifest(
         )
     else:
         version = HYBRID_TABLE_PROSE_VERSION
-        result_schema = HYBRID_SCHEMA_VERSION
+        inferred_schema = HYBRID_SCHEMA_VERSION
         components.update(
             {
                 "text_stream": TEXT_PARSER_VERSION,
@@ -912,9 +963,83 @@ def _algorithm_manifest(
         "version": version,
         "components": components,
         "implementation_sha256": _implementation_sha256(repository_root),
-        "result_schema": result_schema,
+        "result_schema": result_schema if result_schema is not None else inferred_schema,
         "view_preview_chars": VIEW_PREVIEW_CHARS,
         "edge_batch_size": EDGE_BATCH_SIZE,
+    }
+
+
+def _prepared_document_manifest(
+    ingested: list[dict[str, Any]],
+    bundle: PreparedBundle,
+) -> list[dict[str, Any]]:
+    prepared_by_id = {item.document_id: item for item in bundle.documents}
+    result: list[dict[str, Any]] = []
+    for row in ingested:
+        document = prepared_by_id.get(row["document_id"])
+        if document is None:
+            raise ResultInvariantError("ingested document is absent from prepared bundle")
+        if (
+            row["sha256"] != document.prepared_sha256
+            or row["byte_size"] != document.prepared_byte_size
+            or row["codepoint_count"] != document.prepared_codepoint_count
+        ):
+            raise ResultInvariantError("ingested document identity differs from bundle")
+        result.append(
+            {
+                "document_id": document.document_id,
+                "original_sha256": document.original_sha256,
+                "original_byte_size": document.original_byte_size,
+                "original_codepoint_count": document.original_codepoint_count,
+                "prepared_sha256": document.prepared_sha256,
+                "prepared_byte_size": document.prepared_byte_size,
+                "prepared_codepoint_count": document.prepared_codepoint_count,
+                "preprocessing_status": "success",
+                "preprocessing_proposal_count": document.proposal_count,
+                "preprocessing_edit_count": document.edit_count,
+                **{
+                    name: value
+                    for name, value in row.items()
+                    if name
+                    not in {"document_id", "sha256", "byte_size", "codepoint_count"}
+                },
+            }
+        )
+    if len(result) != len(bundle.documents):
+        raise ResultInvariantError("prepared bundle document count changed during ingest")
+    return result
+
+
+def _preprocessing_manifest(bundle: PreparedBundle) -> dict[str, Any]:
+    return {
+        "profile_id": bundle.profile_id,
+        "profile_version": bundle.profile_version,
+        "mdpolish_version": bundle.mdpolish_version,
+        "implementation_sha256": bundle.implementation_sha256,
+        "bundle_id": bundle.bundle_id,
+        "prepare_elapsed_seconds": bundle.prepare_elapsed_seconds,
+        "sizes": {
+            "original_bytes": sum(item.original_byte_size for item in bundle.documents),
+            "original_codepoints": sum(
+                item.original_codepoint_count for item in bundle.documents
+            ),
+            "prepared_bytes": sum(item.prepared_byte_size for item in bundle.documents),
+            "prepared_codepoints": sum(
+                item.prepared_codepoint_count for item in bundle.documents
+            ),
+        },
+        "modifiers": [
+            {
+                "position": item.position,
+                "modifier_id": item.modifier_id,
+                "modifier_version": item.modifier_version,
+                "parameters": json.loads(item.parameters_json),
+                "applicability": item.applicability,
+                "proposal_count": item.proposal_count,
+                "edit_count": item.edit_count,
+            }
+            for item in bundle.modifiers
+        ],
     }
 
 

@@ -1,4 +1,4 @@
-"""Algorithm-neutral SQLite schemas v4/v5 and bounded read access."""
+"""Algorithm-neutral SQLite schemas v4/v5/v6 and bounded read access."""
 
 from __future__ import annotations
 
@@ -19,7 +19,8 @@ from govdoc_compare.models import (
 
 SCHEMA_VERSION = 4
 HYBRID_SCHEMA_VERSION = 5
-SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3, 4, 5)
+PREPROCESSING_SCHEMA_VERSION = 6
+SUPPORTED_SCHEMA_VERSIONS = (1, 2, 3, 4, 5, 6)
 VIEW_PREVIEW_CHARS = 200
 _METRIC_LABELS = {
     "simhash_hamming": "SimHash Hamming",
@@ -147,22 +148,76 @@ _SCHEMA_V5 = _SCHEMA.replace(
 if _SCHEMA_V5 == _SCHEMA:
     raise RuntimeError("schema v5 identity constraint was not applied")
 
+_SCHEMA_V6 = _SCHEMA_V5 + """
+CREATE TABLE preprocessing_run (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    bundle_id TEXT NOT NULL,
+    profile_id TEXT NOT NULL,
+    profile_version TEXT NOT NULL,
+    mdpolish_version TEXT NOT NULL,
+    implementation_sha256 TEXT NOT NULL,
+    prepare_elapsed_seconds REAL NOT NULL CHECK(prepare_elapsed_seconds >= 0)
+);
+CREATE TABLE preprocessing_documents (
+    document_id TEXT PRIMARY KEY REFERENCES documents(document_id),
+    original_sha256 TEXT NOT NULL,
+    original_byte_size INTEGER NOT NULL CHECK(original_byte_size >= 0),
+    original_codepoint_count INTEGER NOT NULL CHECK(original_codepoint_count >= 0),
+    prepared_sha256 TEXT NOT NULL,
+    prepared_byte_size INTEGER NOT NULL CHECK(prepared_byte_size >= 0),
+    prepared_codepoint_count INTEGER NOT NULL CHECK(prepared_codepoint_count >= 0),
+    profile_id TEXT NOT NULL,
+    profile_version TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status = 'success'),
+    proposal_count INTEGER NOT NULL CHECK(proposal_count >= 0),
+    edit_count INTEGER NOT NULL CHECK(edit_count >= 0)
+) WITHOUT ROWID;
+CREATE TABLE preprocessing_modifiers (
+    position INTEGER PRIMARY KEY,
+    modifier_id TEXT NOT NULL UNIQUE,
+    modifier_version TEXT NOT NULL,
+    parameters_json TEXT NOT NULL,
+    applicability TEXT NOT NULL,
+    proposal_count INTEGER NOT NULL CHECK(proposal_count >= 0),
+    edit_count INTEGER NOT NULL CHECK(edit_count >= 0)
+);
+CREATE TABLE preprocessing_map_segments (
+    document_id TEXT NOT NULL REFERENCES preprocessing_documents(document_id),
+    ordinal INTEGER NOT NULL,
+    prepared_start INTEGER NOT NULL CHECK(prepared_start >= 0),
+    prepared_end INTEGER NOT NULL CHECK(prepared_end > prepared_start),
+    original_start INTEGER NOT NULL CHECK(original_start >= 0),
+    original_end INTEGER NOT NULL CHECK(original_end > original_start),
+    content_sha256 TEXT NOT NULL,
+    PRIMARY KEY(document_id, ordinal)
+) WITHOUT ROWID;
+CREATE INDEX preprocessing_segments_by_prepared
+    ON preprocessing_map_segments(document_id, prepared_start, prepared_end);
+"""
+
 
 class ResultStorage:
     """Transactional writer for one explicitly selected result schema."""
 
     def __init__(self, path: Path, *, schema_version: int = SCHEMA_VERSION) -> None:
-        if schema_version not in {SCHEMA_VERSION, HYBRID_SCHEMA_VERSION}:
-            raise ValueError("ResultStorage only writes schema v4 or v5")
+        if schema_version not in {
+            SCHEMA_VERSION,
+            HYBRID_SCHEMA_VERSION,
+            PREPROCESSING_SCHEMA_VERSION,
+        }:
+            raise ValueError("ResultStorage only writes schema v4, v5, or v6")
         self.path = path
         self.schema_version = schema_version
         self.connection = sqlite3.connect(path)
         self.connection.execute("PRAGMA foreign_keys = ON")
         self.connection.execute("PRAGMA journal_mode = WAL")
         self.connection.execute(f"PRAGMA user_version = {schema_version}")
-        self.connection.executescript(
-            _SCHEMA_V5 if schema_version == HYBRID_SCHEMA_VERSION else _SCHEMA
-        )
+        schema = {
+            SCHEMA_VERSION: _SCHEMA,
+            HYBRID_SCHEMA_VERSION: _SCHEMA_V5,
+            PREPROCESSING_SCHEMA_VERSION: _SCHEMA_V6,
+        }[schema_version]
+        self.connection.executescript(schema)
         self._string_ids: dict[str, int] = {}
         self._item_by_canonical: dict[int | tuple[str, int], int] = {}
         self._fingerprints: dict[int, int] = {}
@@ -179,6 +234,92 @@ class ResultStorage:
         self.connection.execute(
             "INSERT INTO documents VALUES (?, ?, ?, ?, ?)",
             (document_id, ordinal, sha256, byte_size, codepoint_count),
+        )
+
+    def insert_preprocessing_bundle(self, bundle: Any) -> None:
+        """Copy one already validated prepared-bundle identity into schema v6."""
+        if self.schema_version != PREPROCESSING_SCHEMA_VERSION:
+            raise ResultInvariantError("preprocessing metadata requires schema v6")
+        self.connection.execute(
+            "INSERT INTO preprocessing_run VALUES (1, ?, ?, ?, ?, ?, ?)",
+            (
+                bundle.bundle_id,
+                bundle.profile_id,
+                bundle.profile_version,
+                bundle.mdpolish_version,
+                bundle.implementation_sha256,
+                bundle.prepare_elapsed_seconds,
+            ),
+        )
+        for document in bundle.documents:
+            stored = self.connection.execute(
+                "SELECT sha256, byte_size, codepoint_count FROM documents WHERE document_id = ?",
+                (document.document_id,),
+            ).fetchone()
+            if stored != (
+                document.prepared_sha256,
+                document.prepared_byte_size,
+                document.prepared_codepoint_count,
+            ):
+                raise ResultInvariantError(
+                    "prepared document identity differs from ingested input"
+                )
+            self.connection.execute(
+                """INSERT INTO preprocessing_documents(
+                    document_id, original_sha256, original_byte_size,
+                    original_codepoint_count, prepared_sha256, prepared_byte_size,
+                    prepared_codepoint_count, profile_id, profile_version, status,
+                    proposal_count, edit_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'success', ?, ?)""",
+                (
+                    document.document_id,
+                    document.original_sha256,
+                    document.original_byte_size,
+                    document.original_codepoint_count,
+                    document.prepared_sha256,
+                    document.prepared_byte_size,
+                    document.prepared_codepoint_count,
+                    bundle.profile_id,
+                    bundle.profile_version,
+                    document.proposal_count,
+                    document.edit_count,
+                ),
+            )
+            self.connection.executemany(
+                """INSERT INTO preprocessing_map_segments(
+                    document_id, ordinal, prepared_start, prepared_end,
+                    original_start, original_end, content_sha256
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    (
+                        document.document_id,
+                        ordinal,
+                        segment.prepared_start,
+                        segment.prepared_end,
+                        segment.original_start,
+                        segment.original_end,
+                        segment.content_sha256,
+                    )
+                    for ordinal, segment in enumerate(document.source_map.segments)
+                ),
+            )
+        self.connection.executemany(
+            """INSERT INTO preprocessing_modifiers(
+                position, modifier_id, modifier_version, parameters_json,
+                applicability, proposal_count, edit_count
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (
+                (
+                    modifier.position,
+                    modifier.modifier_id,
+                    modifier.modifier_version,
+                    modifier.parameters_json,
+                    modifier.applicability,
+                    modifier.proposal_count,
+                    modifier.edit_count,
+                )
+                for modifier in bundle.modifiers
+            ),
         )
 
     def intern_string(self, text: str, sha256: str | None = None) -> int:
@@ -253,7 +394,10 @@ class ResultStorage:
         return item_id
 
     def _item_key(self, item_kind: str, canonical_string_id: int) -> int | tuple[str, int]:
-        if self.schema_version == HYBRID_SCHEMA_VERSION:
+        if self.schema_version in {
+            HYBRID_SCHEMA_VERSION,
+            PREPROCESSING_SCHEMA_VERSION,
+        }:
             return (item_kind, canonical_string_id)
         return canonical_string_id
 
@@ -712,6 +856,9 @@ class ResultStorage:
         if malformed_evidence or orphan_evidence:
             raise ResultInvariantError("similar evidence is malformed")
 
+        if self.schema_version == PREPROCESSING_SCHEMA_VERSION:
+            self._validate_preprocessing()
+
         if self.schema_version == HYBRID_SCHEMA_VERSION:
             mixed_groups = self.connection.execute(
                 """SELECT COUNT(*) FROM match_groups g WHERE (
@@ -751,6 +898,105 @@ class ResultStorage:
                 or invalid_aligned_sources
             ):
                 raise ResultInvariantError("hybrid item boundary is invalid")
+
+    def _validate_preprocessing(self) -> None:
+        if self.connection.execute("SELECT COUNT(*) FROM preprocessing_run").fetchone() != (1,):
+            raise ResultInvariantError("schema v6 requires one preprocessing identity")
+        run = self.connection.execute(
+            """SELECT bundle_id, profile_id, profile_version, mdpolish_version,
+                      implementation_sha256, prepare_elapsed_seconds
+               FROM preprocessing_run"""
+        ).fetchone()
+        if (
+            run is None
+            or len(str(run[0])) != 64
+            or str(run[1]) != "govdoc-v1"
+            or str(run[2]) != "1.0.0"
+            or str(run[3]) != "0.7.0"
+            or len(str(run[4])) != 64
+            or float(run[5]) < 0
+        ):
+            raise ResultInvariantError("preprocessing identity is invalid")
+        invalid_documents = self.connection.execute(
+            """SELECT COUNT(*) FROM documents d
+               LEFT JOIN preprocessing_documents p ON p.document_id = d.document_id
+               WHERE p.document_id IS NULL
+                  OR length(p.original_sha256) != 64
+                  OR length(p.prepared_sha256) != 64
+                  OR p.prepared_sha256 != d.sha256
+                  OR p.prepared_byte_size != d.byte_size
+                  OR p.prepared_codepoint_count != d.codepoint_count
+                  OR p.profile_id != ? OR p.profile_version != ?
+                  OR p.status != 'success'""",
+            (run[1], run[2]),
+        ).fetchone()[0]
+        extra_documents = self.connection.execute(
+            """SELECT COUNT(*) FROM preprocessing_documents p
+               LEFT JOIN documents d ON d.document_id = p.document_id
+               WHERE d.document_id IS NULL"""
+        ).fetchone()[0]
+        if invalid_documents or extra_documents:
+            raise ResultInvariantError("preprocessing document identity is invalid")
+        malformed_segments = self.connection.execute(
+            """SELECT COUNT(*) FROM preprocessing_map_segments s
+               JOIN preprocessing_documents d ON d.document_id = s.document_id
+               WHERE s.prepared_end - s.prepared_start != s.original_end - s.original_start
+                  OR s.original_end > d.original_codepoint_count
+                  OR length(s.content_sha256) != 64
+                  OR EXISTS (
+                      SELECT 1 FROM preprocessing_map_segments previous
+                      WHERE previous.document_id = s.document_id
+                        AND previous.ordinal = s.ordinal - 1
+                        AND (previous.prepared_end != s.prepared_start
+                          OR previous.original_end > s.original_start)
+                  )"""
+        ).fetchone()[0]
+        invalid_coverage = self.connection.execute(
+            """SELECT COUNT(*) FROM preprocessing_documents d WHERE
+                 (d.prepared_codepoint_count = 0 AND EXISTS (
+                    SELECT 1 FROM preprocessing_map_segments s
+                    WHERE s.document_id = d.document_id
+                 ))
+                 OR (d.prepared_codepoint_count > 0 AND (
+                    (SELECT COUNT(*) FROM preprocessing_map_segments s
+                     WHERE s.document_id = d.document_id) = 0
+                    OR (SELECT MIN(s.prepared_start) FROM preprocessing_map_segments s
+                        WHERE s.document_id = d.document_id) != 0
+                    OR (SELECT MAX(s.prepared_end) FROM preprocessing_map_segments s
+                        WHERE s.document_id = d.document_id) != d.prepared_codepoint_count
+                    OR (SELECT SUM(s.prepared_end - s.prepared_start)
+                        FROM preprocessing_map_segments s
+                        WHERE s.document_id = d.document_id) != d.prepared_codepoint_count
+                    OR (SELECT MIN(s.ordinal) FROM preprocessing_map_segments s
+                        WHERE s.document_id = d.document_id) != 0
+                    OR (SELECT MAX(s.ordinal) + 1 FROM preprocessing_map_segments s
+                        WHERE s.document_id = d.document_id) !=
+                       (SELECT COUNT(*) FROM preprocessing_map_segments s
+                        WHERE s.document_id = d.document_id)
+                 ))"""
+        ).fetchone()[0]
+        invalid_modifiers = self.connection.execute(
+            """SELECT COUNT(*) FROM preprocessing_modifiers m
+               WHERE m.position < 0 OR NOT json_valid(m.parameters_json)
+                  OR m.applicability = ''
+                  OR length(m.modifier_id) = 0 OR length(m.modifier_version) = 0
+                  OR EXISTS (
+                      SELECT 1 FROM preprocessing_modifiers previous
+                      WHERE previous.position = m.position - 1
+                        AND previous.position + 1 != m.position
+                  )"""
+        ).fetchone()[0]
+        modifier_bounds = self.connection.execute(
+            """SELECT COUNT(*), MIN(position), MAX(position)
+               FROM preprocessing_modifiers"""
+        ).fetchone()
+        if (
+            malformed_segments
+            or invalid_coverage
+            or invalid_modifiers
+            or modifier_bounds != (9, 0, 8)
+        ):
+            raise ResultInvariantError("preprocessing provenance is invalid")
 
     def validate_structured_simhash(self) -> None:
         from govdoc_compare.validation import validate_structured_simhash
@@ -797,12 +1043,17 @@ class ResultStorage:
 
 
 class ResultReader:
-    """Read-only bounded access to an explicitly selected v4/v5 result."""
+    """Read-only bounded access to an explicitly selected v4/v5/v6 result."""
 
     def __init__(self, path: Path, *, schema_version: int = SCHEMA_VERSION) -> None:
-        if schema_version not in {SCHEMA_VERSION, HYBRID_SCHEMA_VERSION}:
-            raise ValueError("ResultReader only reads schema v4 or v5")
+        if schema_version not in {
+            SCHEMA_VERSION,
+            HYBRID_SCHEMA_VERSION,
+            PREPROCESSING_SCHEMA_VERSION,
+        }:
+            raise ValueError("ResultReader only reads schema v4, v5, or v6")
         self.path = path
+        self.schema_version = schema_version
         self.connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         self.connection.row_factory = sqlite3.Row
         version = int(self.connection.execute("PRAGMA user_version").fetchone()[0])
@@ -976,7 +1227,7 @@ class ResultReader:
         items = []
         for row in rows:
             item = dict(row)
-            item["source_spans"] = [
+            spans = [
                 dict(span)
                 for span in self.connection.execute(
                     """SELECT source_block_id, source_start AS start, source_end AS end
@@ -984,6 +1235,19 @@ class ResultReader:
                     (row["occurrence_id"],),
                 ).fetchall()
             ]
+            if self.schema_version == PREPROCESSING_SCHEMA_VERSION:
+                item["source_spans"] = [
+                    prepared_source_span(
+                        self.connection,
+                        document_id=str(row["document_id"]),
+                        source_block_id=str(span["source_block_id"]),
+                        prepared_start=int(span["start"]),
+                        prepared_end=int(span["end"]),
+                    )
+                    for span in spans
+                ]
+            else:
+                item["source_spans"] = spans
             items.append(item)
         return items
 
@@ -1030,6 +1294,49 @@ def metric_label(metric: str) -> str:
     """Return the reviewed display label for a persisted metric name."""
 
     return _METRIC_LABELS.get(metric, "证据指标")
+
+
+def prepared_source_span(
+    connection: sqlite3.Connection,
+    *,
+    document_id: str,
+    source_block_id: str | None,
+    prepared_start: int,
+    prepared_end: int,
+) -> dict[str, Any]:
+    """Return an explicitly named prepared span and its original projection."""
+    if not 0 <= prepared_start < prepared_end:
+        raise ResultInvariantError("prepared source span is invalid")
+    rows = connection.execute(
+        """SELECT prepared_start, prepared_end, original_start, original_end
+           FROM preprocessing_map_segments
+           WHERE document_id = ? AND prepared_end > ? AND prepared_start < ?
+           ORDER BY ordinal""",
+        (document_id, prepared_start, prepared_end),
+    ).fetchall()
+    projected: list[dict[str, int]] = []
+    covered = 0
+    for segment_start, segment_end, original_start, _ in rows:
+        overlap_start = max(prepared_start, int(segment_start))
+        overlap_end = min(prepared_end, int(segment_end))
+        if overlap_start >= overlap_end:
+            continue
+        mapped_start = int(original_start) + overlap_start - int(segment_start)
+        mapped_end = mapped_start + overlap_end - overlap_start
+        if projected and projected[-1]["end"] == mapped_start:
+            projected[-1]["end"] = mapped_end
+        else:
+            projected.append({"start": mapped_start, "end": mapped_end})
+        covered += overlap_end - overlap_start
+    if covered != prepared_end - prepared_start:
+        raise ResultInvariantError("prepared source span lacks original provenance")
+    return {
+        **({"source_block_id": source_block_id} if source_block_id is not None else {}),
+        "coordinate_space": "prepared",
+        "prepared_start": prepared_start,
+        "prepared_end": prepared_end,
+        "original_spans": projected,
+    }
 
 
 def alignment_record(

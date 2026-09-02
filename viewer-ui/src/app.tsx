@@ -434,6 +434,7 @@ function ViewerPage({ route }: { route: Route }) {
             <span>{overview.database_counts.documents} 份文档</span>
             <span>{formatSeconds(overview.manifest.elapsed_seconds)}</span>
             <span>schema {String(overview.manifest.algorithm.result_schema ?? "—")}</span>
+            <span>清洗：{overview.run.preprocessing_profile ?? "none"}</span>
           </div>
         </div>
         <span className="safety-badge compact">只读</span>
@@ -1455,7 +1456,11 @@ function OccurrenceMeta({
       <span>来源：{documentLabel(occurrence.document_id, documentLabels)}</span>
       <span className="mono">{occurrence.block_id}</span>
       <span>
-        source spans：{occurrence.source_spans.map((span) => `[${span.start}, ${span.end})`).join("、") || "—"}
+        source spans：{occurrence.source_spans.map((span) =>
+          span.coordinate_space === "prepared"
+            ? `清洗后[${span.prepared_start}, ${span.prepared_end}) → 原文${(span.original_spans ?? []).map((item) => `[${item.start}, ${item.end})`).join("+")}`
+            : `[${span.start}, ${span.end})`,
+        ).join("、") || "—"}
       </span>
     </div>
   );
@@ -1639,7 +1644,7 @@ function readRouteRoot(): Route {
 }
 
 function supportsSegments(run: RunRecord): boolean {
-  return run.algorithm_id === "structured-simhash" && run.result_schema === 4;
+  return run.algorithm_id === "structured-simhash" && [4, 6].includes(run.result_schema ?? -1);
 }
 
 function segmentKindLabel(unitKind: SegmentSummary["unit_kind"]): string {

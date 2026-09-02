@@ -19,3 +19,7 @@ class BudgetExceededError(CompareError):
 
 class ResultInvariantError(CompareError):
     """The algorithm or result store violated an internal invariant."""
+
+
+class PreprocessingError(CompareError):
+    """The approved Markdown preprocessing profile did not complete safely."""

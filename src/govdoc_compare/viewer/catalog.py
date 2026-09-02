@@ -1,4 +1,4 @@
-"""Safely discover legacy flat and schema-v4/v5 two-level result runs."""
+"""Safely discover legacy flat and schema-v4/v5/v6 two-level result runs."""
 
 from __future__ import annotations
 
@@ -224,6 +224,8 @@ class RunRecord:
     case_id: str | None = None
     comparison_id: str | None = None
     algorithm_id: str | None = None
+    preprocessing_profile: str | None = None
+    prepared_bundle_id: str | None = None
     result_schema: int | None = None
     started_at: str | None = None
     document_count: int | None = None
@@ -244,7 +246,7 @@ class RunRecord:
 
 
 class ResultCatalog:
-    """Discover direct legacy runs plus allowlisted two-level v4/v5 runs."""
+    """Discover direct legacy runs plus allowlisted two-level modern runs."""
 
     def __init__(self, results_root: Path) -> None:
         if results_root.is_symlink() or not results_root.is_dir():
@@ -299,6 +301,10 @@ class ResultCatalog:
         if target.comparison_id is None or target.case_id is None:
             return []
         target_digests = sorted(self.read_document_digests(run_id).values())
+        target_preprocessing = (
+            target.preprocessing_profile,
+            target.prepared_bundle_id,
+        )
         if not target_digests:
             return []
         siblings = []
@@ -307,6 +313,11 @@ class ResultCatalog:
                 record.available
                 and record.comparison_id == target.comparison_id
                 and record.case_id == target.case_id
+                and (
+                    record.preprocessing_profile,
+                    record.prepared_bundle_id,
+                )
+                == target_preprocessing
                 and sorted(self.read_document_digests(record.run_id).values())
                 == target_digests
             ):
@@ -322,6 +333,7 @@ class ResultCatalog:
         sizes = _safe_mapping(manifest.get("sizes"))
         stage_seconds = _safe_mapping(manifest.get("stage_seconds"))
         component_seconds = _safe_mapping(manifest.get("component_seconds"))
+        preprocessing = _safe_preprocessing(manifest.get("preprocessing"))
         git = _safe_mapping(manifest.get("git"))
         if schema == 2:
             algorithm = _safe_mapping(manifest.get("algorithm"))
@@ -370,6 +382,7 @@ class ResultCatalog:
             "case_id": _safe_case_id(manifest.get("case_id")),
             "comparison_id": comparison_id,
             "algorithm": safe_algorithm,
+            "preprocessing": preprocessing,
             "status": "completed",
             "started_at": _safe_started_at(manifest.get("started_at")),
             "elapsed_seconds": _optional_number(manifest.get("elapsed_seconds")),
@@ -401,12 +414,18 @@ class ResultCatalog:
         documents = manifest.get("documents")
         if not isinstance(documents, list):
             return {}
+        preprocessing = _safe_preprocessing(manifest.get("preprocessing"))
+        digest_field = (
+            "prepared_sha256"
+            if preprocessing.get("profile_id") == "govdoc-v1"
+            else "sha256"
+        )
         result: dict[str, str] = {}
         for document in documents:
             if not isinstance(document, dict):
                 return {}
             document_id = document.get("document_id")
-            digest = document.get("sha256")
+            digest = document.get(digest_field)
             if (
                 not isinstance(document_id, str)
                 or _DOCUMENT_ID_RE.fullmatch(document_id) is None
@@ -488,16 +507,46 @@ class ResultCatalog:
                         available=False,
                         error="不支持的结果 schema: 5",
                     )
-                expected_schema = 5 if algorithm == "hybrid-table-prose" else 4
-                if schema == 2 and version != expected_schema:
-                    return RunRecord(**safe, available=False, error="manifest 与结果 schema 不一致")
                 declared_schema = _optional_int(
                     _safe_mapping(manifest.get("algorithm")).get("result_schema")
                 )
                 if schema == 2 and declared_schema != version:
                     return RunRecord(**safe, available=False, error="manifest 与结果 schema 不一致")
+                if version == 6:
+                    preprocessing = _safe_preprocessing(manifest.get("preprocessing"))
+                    if (
+                        schema != 2
+                        or preprocessing.get("profile_id") != "govdoc-v1"
+                        or preprocessing.get("bundle_id") is None
+                    ):
+                        return RunRecord(
+                            **safe,
+                            available=False,
+                            error="v6 preprocessing 身份无效",
+                        )
+                    database_preprocessing = connection.execute(
+                        """SELECT bundle_id, profile_id
+                           FROM preprocessing_run WHERE singleton = 1"""
+                    ).fetchone()
+                    if tuple(database_preprocessing or ()) != (
+                        preprocessing["bundle_id"],
+                        preprocessing["profile_id"],
+                    ):
+                        return RunRecord(
+                            **safe,
+                            available=False,
+                            error="manifest 与 preprocessing 结果不一致",
+                        )
+                else:
+                    expected_schema = 5 if algorithm == "hybrid-table-prose" else 4
+                    if schema == 2 and version != expected_schema:
+                        return RunRecord(
+                            **safe,
+                            available=False,
+                            error="manifest 与结果 schema 不一致",
+                        )
                 document_count = int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
-                if version in {4, 5}:
+                if version in {4, 5, 6}:
                     exact_count = int(connection.execute("SELECT COUNT(*) FROM match_groups WHERE category = 'exact'").fetchone()[0])
                     similar_count = int(connection.execute("SELECT COUNT(*) FROM match_groups WHERE category = 'similar'").fetchone()[0])
                 else:
@@ -538,11 +587,14 @@ def _record_fields(
     sizes = _safe_mapping(manifest.get("sizes"))
     case_id = _safe_case_id(manifest.get("case_id"))
     started_at = _safe_started_at(manifest.get("started_at"))
+    preprocessing = _safe_preprocessing(manifest.get("preprocessing"))
     return {
         "run_id": run_id,
         "case_id": case_id,
         "comparison_id": comparison_id,
         "algorithm_id": algorithm_id,
+        "preprocessing_profile": preprocessing.get("profile_id", "none"),
+        "prepared_bundle_id": preprocessing.get("bundle_id"),
         "started_at": started_at,
         "elapsed_seconds": _optional_number(manifest.get("elapsed_seconds")),
         "result_bytes": _optional_int(sizes.get("result_bytes")),
@@ -575,6 +627,21 @@ def _split_run_id(run_id: str) -> tuple[str | None, str]:
 
 def _safe_mapping(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
+
+
+def _safe_preprocessing(value: Any) -> dict[str, str | None]:
+    mapping = _safe_mapping(value)
+    profile_id = mapping.get("profile_id")
+    bundle_id = mapping.get("bundle_id")
+    return {
+        "profile_id": profile_id if profile_id == "govdoc-v1" else "none",
+        "bundle_id": (
+            bundle_id
+            if isinstance(bundle_id, str)
+            and re.fullmatch(r"[0-9a-f]{64}", bundle_id) is not None
+            else None
+        ),
+    }
 
 
 def _safe_numeric_config(value: dict[str, Any]) -> dict[str, int | float]:

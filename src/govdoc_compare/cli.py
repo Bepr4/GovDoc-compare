@@ -22,11 +22,31 @@ from govdoc_compare.errors import (
 )
 from govdoc_compare.models import InputDocument
 from govdoc_compare.pipeline import run_compare
+from govdoc_compare.preprocessing.bundle import (
+    load_prepared_bundle,
+    prepare_documents,
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="govdoc-compare")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    prepare_parser = subparsers.add_parser(
+        "prepare", help="prepare one immutable GovDoc Markdown case bundle"
+    )
+    prepare_parser.add_argument("--case-id", required=True)
+    prepare_parser.add_argument(
+        "--preprocessing-profile",
+        required=True,
+        choices=("govdoc-v1",),
+    )
+    prepare_parser.add_argument(
+        "--input",
+        action="append",
+        required=True,
+        metavar="DOCUMENT_ID=PATH",
+        help="repeat for every input document",
+    )
     run_parser = subparsers.add_parser(
         "run", help="run one anonymous Markdown comparison"
     )
@@ -38,12 +58,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_parser.add_argument("--comparison-id", required=True)
     run_parser.add_argument(
+        "--preprocessing-profile",
+        required=True,
+        choices=("none", "govdoc-v1"),
+    )
+    run_parser.add_argument(
         "--input",
         action="append",
-        required=True,
         metavar="DOCUMENT_ID=PATH",
         help="repeat for every input document",
     )
+    run_parser.add_argument("--prepared-bundle")
     run_parser.add_argument("--output", required=True, type=Path)
     run_parser.add_argument("--hamming-threshold", type=int)
     run_parser.add_argument("--stream-scope", choices=("all", "prose"))
@@ -72,12 +97,51 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.command != "run":
-        parser.error("unknown command")
 
     try:
-        documents = [_parse_input(value) for value in args.input]
+        if args.command == "prepare":
+            documents = [_parse_input(value) for value in args.input]
+            bundle = prepare_documents(
+                documents,
+                case_id=args.case_id,
+                limits=RunLimits(),
+            )
+            print(
+                json.dumps(
+                    {
+                        "case_id": bundle.case_id,
+                        "preprocessing_profile": bundle.profile_id,
+                        "bundle_id": bundle.bundle_id,
+                        "bundle_path": str(bundle.path),
+                        "status": "reused" if bundle.reused else "completed",
+                        "document_count": len(bundle.documents),
+                        "prepare_elapsed_seconds": bundle.prepare_elapsed_seconds,
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+
         algorithm = _algorithm_config(args, parser)
+        if args.preprocessing_profile == "none":
+            if not args.input or args.prepared_bundle is not None:
+                raise InvalidInputError(
+                    "none preprocessing requires --input and rejects --prepared-bundle"
+                )
+            documents: list[InputDocument] | None = [
+                _parse_input(value) for value in args.input
+            ]
+            bundle = None
+        else:
+            if args.input or args.prepared_bundle is None:
+                raise InvalidInputError(
+                    "govdoc-v1 requires --prepared-bundle and rejects --input"
+                )
+            documents = None
+            bundle = load_prepared_bundle(
+                case_id=args.case_id,
+                bundle_id=args.prepared_bundle,
+            )
         summary = run_compare(
             documents,
             args.output,
@@ -91,6 +155,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 timeout_seconds=None if args.no_timeout else args.timeout_seconds,
             ),
             algorithm=algorithm,
+            preprocessing_profile=args.preprocessing_profile,
+            prepared_bundle=bundle,
         )
     except InvalidInputError as exc:
         _print_error(exc)
@@ -114,6 +180,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "status": summary.status,
                 "output": str(summary.output_dir),
                 "counts": dict(summary.counts),
+                "preprocessing_profile": args.preprocessing_profile,
+                **(
+                    {"prepared_bundle_id": bundle.bundle_id}
+                    if bundle is not None
+                    else {}
+                ),
             },
             ensure_ascii=False,
         )

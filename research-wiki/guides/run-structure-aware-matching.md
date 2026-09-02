@@ -1,6 +1,6 @@
 # 运行三套 compare 研究算法
 
-> **已验证：2026-08-19。更新触发点。** CLI、输出目录、算法参数、benchmark 或安全检查命令改变时，
+> **已验证：2026-08-30。更新触发点。** CLI、preprocessing profile、输出目录、算法参数、benchmark 或安全检查命令改变时，
 > 必须同步重验并更新本文。
 
 本指南只运行本仓库研究代码。输入 Markdown 保持只读，结果写入被 Git 忽略的 `experiments/`；不要提交
@@ -9,13 +9,43 @@
 ## 1. 准备和测试
 
 ```bash
+mdpolish_tmp_dir="$(mktemp -d)"
+gh release download v0.7.0 \
+  --repo Bepr4/mdpolish \
+  --pattern 'mdpolish-0.7.0-py3-none-any.whl' \
+  --dir "$mdpolish_tmp_dir"
+sha256sum "$mdpolish_tmp_dir/mdpolish-0.7.0-py3-none-any.whl"
+conda run -n GovDoc-SaaS python -m pip install \
+  "$mdpolish_tmp_dir/mdpolish-0.7.0-py3-none-any.whl"
 conda run -n GovDoc-SaaS python -m pip install --no-deps -e .
 conda run -n GovDoc-SaaS python -m govdoc_compare --help
 conda run -n GovDoc-SaaS python -m pytest -q
 cd viewer-ui && npm ci && npm run test && npm run build && cd ..
 ```
 
+GitHub 仓库需要当前 `gh` 已有读取 release 的权限；wheel 的预期 SHA-256 见迁移验收记录。`pyproject.toml`
+仍固定要求 `mdpolish==0.7.0`，不能拿其他本地版本冒充。
+
 未设置 `GOVDOC_COMPARE_DATA_ROOT` 时，真实数据测试显示为 skip，不是失败。
+
+### 1.1 一个 case 只清洗一次
+
+下面把两份只读 Markdown 作为一个匿名 case 清洗。`document_id` 必须稳定且不含文件名信息：
+
+```bash
+conda run -n GovDoc-SaaS python -m govdoc_compare prepare \
+  --case-id local-check \
+  --preprocessing-profile govdoc-v1 \
+  --input d0001=/read-only/path/a.md \
+  --input d0002=/read-only/path/b.md
+```
+
+成功输出 `bundle_id`。首次运行把清洗后的完整 Markdown 和 provenance 写入
+`experiments/prepared/govdoc-v1/local-check/<bundle-id>/`；相同输入再运行返回 `status=reused`，不会重新执行
+Modifier。该目录含真实文书派生内容，只供本机研究，已被 Git 忽略，不提交也不自动清理。
+
+后面的单次算法命令都使用这一个 `<bundle-id>`。如果只想复现未清洗历史结果，则改用
+`--preprocessing-profile none` 和原来的多个 `--input`；`none` 与 `--prepared-bundle` 不能混用。
 
 ## 2. 运行结构化 SimHash
 
@@ -24,11 +54,11 @@ cd viewer-ui && npm ci && npm run test && npm run build && cd ..
 ```bash
 conda run -n GovDoc-SaaS python -m govdoc_compare run \
   --algorithm structured-simhash \
+  --preprocessing-profile govdoc-v1 \
+  --prepared-bundle <bundle-id> \
   --comparison-id study-20260816-local-check \
   --case-id local-check \
   --hamming-threshold 10 \
-  --input d0001=/read-only/path/a.md \
-  --input d0002=/read-only/path/b.md \
   --output experiments/results/structured-simhash/study-v1-local-check-r1
 ```
 
@@ -40,6 +70,8 @@ conda run -n GovDoc-SaaS python -m govdoc_compare run \
 ```bash
 conda run -n GovDoc-SaaS python -m govdoc_compare run \
   --algorithm local-reuse \
+  --preprocessing-profile govdoc-v1 \
+  --prepared-bundle <bundle-id> \
   --comparison-id study-20260816-local-check \
   --case-id local-check \
   --stream-scope prose \
@@ -53,8 +85,6 @@ conda run -n GovDoc-SaaS python -m govdoc_compare run \
   --max-seed-pair-product-per-key 100000 \
   --max-seed-pairs 5000000 \
   --max-alignment-candidates 250000 \
-  --input d0001=/read-only/path/a.md \
-  --input d0002=/read-only/path/b.md \
   --output experiments/results/local-reuse/study-v1-local-check-r1
 ```
 
@@ -69,6 +99,8 @@ conda run -n GovDoc-SaaS python -m govdoc_compare run \
 ```bash
 conda run -n GovDoc-SaaS python -m govdoc_compare run \
   --algorithm hybrid-table-prose \
+  --preprocessing-profile govdoc-v1 \
+  --prepared-bundle <bundle-id> \
   --comparison-id study-20260819-local-check \
   --case-id local-check \
   --hamming-threshold 10 \
@@ -82,12 +114,10 @@ conda run -n GovDoc-SaaS python -m govdoc_compare run \
   --max-seed-pair-product-per-key 100000 \
   --max-seed-pairs 5000000 \
   --max-alignment-candidates 250000 \
-  --input d0001=/read-only/path/a.md \
-  --input d0002=/read-only/path/b.md \
   --output experiments/results/hybrid-table-prose/study-v1-local-check-r1
 ```
 
-成功结果使用 schema v5。组 ID 的 `table-` / `prose-` 前缀和查看器中的“表格 SimHash”/“正文局部复用”
+使用 `govdoc-v1` 时三种算法都写 schema v6；使用 `none` 时前两种算法写 v4、融合算法写 v5。组 ID 的 `table-` / `prose-` 前缀和查看器中的“表格 SimHash”/“正文局部复用”
 标签说明证据来源；不能把两种 metric 换算成一个相似度。
 
 成功目录含 `result.sqlite3`、`manifest.json` 和 `summary.json`。安全检查只打印匿名计数和资源指标：
@@ -104,10 +134,11 @@ comparison ID：
 
 ```bash
 tmux new-session -s govdoc-compare-study
-conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
+conda run --no-capture-output -n GovDoc-SaaS python -m research.benchmark \
   --data-root /home/lihaoze/gov_test_data/compare \
   --runs 1 \
   --output-prefix compare-study \
+  --preprocessing-profile govdoc-v1 \
   --algorithm structured-simhash \
   --algorithm local-reuse \
   --algorithm hybrid-table-prose \
@@ -125,9 +156,12 @@ conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
   --max-alignment-candidates 250000
 ```
 
-每个任务使用独立 Python 进程，只打印匿名用例、算法、计数和资源指标。单轮耗时不能表述为均值或稳定性能。
+benchmark 对每个 case 先 prepare 一次，再把同一个 bundle ID 交给全部算法和轮次；已有 bundle 直接复用。
+准备耗时与算法耗时分开记录。每个算法任务使用独立 Python 进程，只打印匿名用例、算法、计数和资源指标。
+单轮耗时不能表述为均值或稳定性能。
 
-2026-08-16 使用相同数值参数和当时隐含的 `stream_scope=all`、`--output-prefix dual-seven`，对七个真实用例的
+2026-08-16 使用未清洗输入（现在对应 `--preprocessing-profile none`）、相同数值参数和当时隐含的
+`stream_scope=all`、`--output-prefix dual-seven`，对七个真实用例的
 两套算法各尝试一次。结果如下：
 
 | 用例 | `structured-simhash` | `local-reuse` |
@@ -176,10 +210,11 @@ candidate、edge spool、页面体积或物理磁盘边界。`--max-blocks` 默�
 ```bash
 tmux new-session -d -s govdoc-local-unbounded \
   "cd /home/lihaoze/work/GovDoc-compare && \
-  conda run --no-capture-output -n GovDoc-SaaS python research/benchmark.py \
+  conda run --no-capture-output -n GovDoc-SaaS python -m research.benchmark \
     --data-root /home/lihaoze/gov_test_data/compare \
     --runs 1 \
     --output-prefix local-unbounded \
+    --preprocessing-profile none \
     --algorithm local-reuse \
     --stream-scope all \
     --no-timeout \
@@ -217,7 +252,8 @@ tmux new-session -d -s govdoc-local-unbounded \
 
 ### 4.3 正文范围实验
 
-2026-08-19 按第 4 节命令的 local-reuse 参数，只选择 `001-2`、`002-21`、`006-3`，使用
+2026-08-19 使用未清洗输入（`--preprocessing-profile none`），按第 4 节命令的 local-reuse 参数，只选择
+`001-2`、`002-21`、`006-3`，使用
 `--stream-scope prose --max-blocks 120000` 串行各运行一次。300 秒墙钟和默认结果字节预算均未关闭：
 
 | 用例 | 结果 | stream building | alignment candidate | 说明 |
@@ -243,7 +279,8 @@ tmux new-session -d -s govdoc-local-unbounded \
 
 ### 4.4 融合算法真实实验
 
-2026-08-19 按第 3.1 节参数，对 `001-2`、`002-21`、`006-3` 串行各运行一次默认预算。结果是：`001`
+2026-08-19 使用未清洗输入（`--preprocessing-profile none`），按第 3.1 节算法参数，对
+`001-2`、`002-21`、`006-3` 串行各运行一次默认预算。结果是：`001`
 300 秒超时，`002` 超过默认 100,000 block 包络，`006` 在 11.66 秒内完成。
 
 design `0014` 已批准只对默认失败用例另起诊断补跑。复现命令仍使用第 4 节 benchmark，只选择融合算法与

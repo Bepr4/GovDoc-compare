@@ -91,13 +91,23 @@ def test_queries_reject_context_outside_bounds(tmp_path) -> None:
         reader.close()
 
 
-def test_queries_reject_unknown_schema_v6(tmp_path) -> None:
+def test_queries_reject_unknown_schema_v7(tmp_path) -> None:
     database = tmp_path / "unknown.sqlite3"
+    connection = sqlite3.connect(database)
+    connection.execute("PRAGMA user_version = 7")
+    connection.close()
+
+    with pytest.raises(ViewerQueryError, match="unsupported result schema: 7"):
+        ViewerQueries(database)
+
+
+def test_queries_reject_schema_v6_without_preprocessing_tables(tmp_path) -> None:
+    database = tmp_path / "invalid-v6.sqlite3"
     connection = sqlite3.connect(database)
     connection.execute("PRAGMA user_version = 6")
     connection.close()
 
-    with pytest.raises(ViewerQueryError, match="unsupported result schema: 6"):
+    with pytest.raises(ViewerQueryError, match="lacks preprocessing provenance"):
         ViewerQueries(database)
 
 

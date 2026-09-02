@@ -8,10 +8,12 @@ import sqlite3
 from typing import Any
 
 from govdoc_compare.storage import (
+    PREPROCESSING_SCHEMA_VERSION,
     SUPPORTED_SCHEMA_VERSIONS,
     VIEW_PREVIEW_CHARS,
     ResultReader,
     metric_label,
+    prepared_source_span,
 )
 from govdoc_compare.viewer.segments import (
     DisplayRelation,
@@ -47,13 +49,29 @@ class ViewerQueries:
         if version not in SUPPORTED_SCHEMA_VERSIONS:
             self.connection.close()
             raise ViewerQueryError(f"unsupported result schema: {version}")
+        if version == PREPROCESSING_SCHEMA_VERSION:
+            required = {
+                "preprocessing_run",
+                "preprocessing_documents",
+                "preprocessing_modifiers",
+                "preprocessing_map_segments",
+            }
+            tables = {
+                str(row[0])
+                for row in self.connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            if not required <= tables:
+                self.connection.close()
+                raise ViewerQueryError("result schema 6 lacks preprocessing provenance")
         self.schema_version = version
 
     def close(self) -> None:
         self.connection.close()
 
     def counts(self) -> dict[str, int]:
-        if self.schema_version in {4, 5}:
+        if self.schema_version in {4, 5, 6}:
             reader = ResultReader(
                 self.database_path, schema_version=self.schema_version
             )
@@ -96,8 +114,8 @@ class ViewerQueries:
     ) -> SegmentIndex:
         """Derive strict-adjacency display segments without writing the result."""
 
-        if self.schema_version != 4:
-            raise ViewerQueryError("display segments require result schema 4")
+        if self.schema_version not in {4, 6}:
+            raise ViewerQueryError("display segments require result schema 4 or 6")
         if category not in {"exact", "similar"}:
             raise ViewerQueryError("invalid segment category")
         if not left_document_id or not right_document_id:
@@ -212,12 +230,23 @@ class ViewerQueries:
             {int(occurrence["occurrence_id"]) for occurrence in occurrences}
         )
         for occurrence in occurrences:
-            occurrence["source_spans"] = [
-                {"source_block_id": block_id, "start": start, "end": end}
-                for block_id, start, end in spans.get(
-                    int(occurrence["occurrence_id"]), ()
-                )
-            ]
+            raw_spans = spans.get(int(occurrence["occurrence_id"]), ())
+            if self.schema_version == PREPROCESSING_SCHEMA_VERSION:
+                occurrence["source_spans"] = [
+                    prepared_source_span(
+                        self.connection,
+                        document_id=str(occurrence["document_id"]),
+                        source_block_id=block_id,
+                        prepared_start=start,
+                        prepared_end=end,
+                    )
+                    for block_id, start, end in raw_spans
+                ]
+            else:
+                occurrence["source_spans"] = [
+                    {"source_block_id": block_id, "start": start, "end": end}
+                    for block_id, start, end in raw_spans
+                ]
         return detail
 
     def _fetch_exact_segment_relations(
@@ -450,7 +479,7 @@ class ViewerQueries:
         if sort not in allowed_sorts[category]:
             raise ViewerQueryError("invalid group sort")
         offset = (page - 1) * page_size
-        if self.schema_version in {4, 5}:
+        if self.schema_version in {4, 5, 6}:
             rows, total = self._fetch_v4_page(
                 category, page_size, offset, min_length, min_documents, sort
             )
@@ -473,7 +502,7 @@ class ViewerQueries:
         }
 
     def fetch_group_detail(self, category: str, group_id: str) -> dict[str, Any]:
-        if self.schema_version in {4, 5}:
+        if self.schema_version in {4, 5, 6}:
             reader = ResultReader(
                 self.database_path, schema_version=self.schema_version
             )
@@ -502,7 +531,7 @@ class ViewerQueries:
         end = block_index + radius
         if expanded_block is not None and not start <= expanded_block <= end:
             raise ViewerQueryError("expanded block is outside context")
-        if self.schema_version in {4, 5} and occurrence_id is not None:
+        if self.schema_version in {4, 5, 6} and occurrence_id is not None:
             if occurrence_id <= 0:
                 raise ViewerQueryError("invalid occurrence id")
             target_rows = self.connection.execute(
@@ -628,12 +657,22 @@ class ViewerQueries:
         ).fetchall()
         items = [dict(row) for row in rows]
         for item in items:
-            item["source_spans"] = [
-                {
-                    "start": int(item.pop("source_start")),
-                    "end": int(item.pop("source_end")),
-                }
-            ]
+            source_start = int(item.pop("source_start"))
+            source_end = int(item.pop("source_end"))
+            if self.schema_version == PREPROCESSING_SCHEMA_VERSION:
+                item["source_spans"] = [
+                    prepared_source_span(
+                        self.connection,
+                        document_id=document_id,
+                        source_block_id=str(item["source_block_id"]),
+                        prepared_start=source_start,
+                        prepared_end=source_end,
+                    )
+                ]
+            else:
+                item["source_spans"] = [
+                    {"start": source_start, "end": source_end}
+                ]
             item["is_target"] = int(item["block_index"]) in target_indexes
             item["truncated"] = int(item["char_length"]) > len(str(item["text"]))
         return {
@@ -923,26 +962,45 @@ class ViewerQueries:
         if not items:
             return items
         occurrence_ids = [int(item["occurrence_id"]) for item in items]
-        spans: dict[int, list[dict[str, int]]] = {
+        spans: dict[int, list[dict[str, Any]]] = {
             occurrence_id: [] for occurrence_id in occurrence_ids
         }
         for offset in range(0, len(occurrence_ids), 500):
             chunk = occurrence_ids[offset : offset + 500]
             placeholders = ",".join("?" for _ in chunk)
+            source_block_select = (
+                ", source_block_id"
+                if self.schema_version == PREPROCESSING_SCHEMA_VERSION
+                else ""
+            )
             span_rows = self.connection.execute(
-                f"""SELECT occurrence_id, source_start, source_end
+                f"""SELECT occurrence_id, source_start, source_end{source_block_select}
                     FROM occurrence_spans
                     WHERE occurrence_id IN ({placeholders})
                     ORDER BY occurrence_id, ordinal""",
                 chunk,
             ).fetchall()
             for span in span_rows:
-                spans[int(span["occurrence_id"])].append(
+                spans[int(span["occurrence_id"])].append(dict(span))
+        for item in items:
+            raw_spans = spans[int(item["occurrence_id"])]
+            if self.schema_version == PREPROCESSING_SCHEMA_VERSION:
+                item["source_spans"] = [
+                    prepared_source_span(
+                        self.connection,
+                        document_id=str(item["document_id"]),
+                        source_block_id=str(span["source_block_id"]),
+                        prepared_start=int(span["source_start"]),
+                        prepared_end=int(span["source_end"]),
+                    )
+                    for span in raw_spans
+                ]
+            else:
+                item["source_spans"] = [
                     {
                         "start": int(span["source_start"]),
                         "end": int(span["source_end"]),
                     }
-                )
-        for item in items:
-            item["source_spans"] = spans[int(item["occurrence_id"])]
+                    for span in raw_spans
+                ]
         return items
