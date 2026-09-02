@@ -5,11 +5,19 @@ from govdoc_compare.config import (
     CompareConfig,
     HybridTableProseConfig,
     LocalReuseConfig,
+    PreprocessingProfile,
     RunLimits,
     StructuredSimHashConfig,
 )
 from govdoc_compare.models import InputDocument, RunSummary
 from govdoc_compare.pipeline import run_compare
+from govdoc_compare.preprocessing.bundle import (
+    PreparedBundle,
+    PreparedDocument,
+    PreparedModifier,
+    load_prepared_bundle,
+    prepare_documents,
+)
 
 __all__ = [
     "AlgorithmConfig",
@@ -17,8 +25,14 @@ __all__ = [
     "InputDocument",
     "HybridTableProseConfig",
     "LocalReuseConfig",
+    "PreparedBundle",
+    "PreparedDocument",
+    "PreparedModifier",
+    "PreprocessingProfile",
     "RunLimits",
     "RunSummary",
     "StructuredSimHashConfig",
+    "load_prepared_bundle",
+    "prepare_documents",
     "run_compare",
 ]

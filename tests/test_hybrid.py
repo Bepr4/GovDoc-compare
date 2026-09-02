@@ -86,6 +86,7 @@ def test_hybrid_pipeline_keeps_table_and_prose_evidence_separate(
         comparison_id="cmp-hybrid",
         limits=RunLimits(),
         algorithm=_config(),
+        preprocessing_profile="none",
     )
 
     assert summary.status == "completed"
@@ -186,6 +187,7 @@ def test_hybrid_pipeline_groups_same_text_once_per_branch(tmp_path, monkeypatch)
         comparison_id="cmp-shared-text",
         limits=RunLimits(),
         algorithm=_config(),
+        preprocessing_profile="none",
     )
 
     connection = sqlite3.connect(output / "result.sqlite3")
@@ -217,6 +219,7 @@ def test_hybrid_branches_match_table_and_prose_oracles(tmp_path, monkeypatch) ->
         comparison_id="cmp-oracle",
         limits=RunLimits(),
         algorithm=config,
+        preprocessing_profile="none",
     )
 
     local_output = (
@@ -229,6 +232,7 @@ def test_hybrid_branches_match_table_and_prose_oracles(tmp_path, monkeypatch) ->
         comparison_id="cmp-oracle",
         limits=RunLimits(),
         algorithm=config.prose,
+        preprocessing_profile="none",
     )
 
     table_inputs = tmp_path / "table-inputs"
@@ -258,6 +262,7 @@ def test_hybrid_branches_match_table_and_prose_oracles(tmp_path, monkeypatch) ->
         comparison_id="cmp-oracle",
         limits=RunLimits(),
         algorithm=config.table,
+        preprocessing_profile="none",
     )
 
     assert _group_signature(
@@ -307,6 +312,7 @@ def test_hybrid_failure_never_publishes_a_partial_database(
             comparison_id="cmp-partial-failure",
             limits=RunLimits(),
             algorithm=_config(),
+            preprocessing_profile="none",
         )
 
     assert {path.name for path in output.iterdir()} == {"failure.json"}

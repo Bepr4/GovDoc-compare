@@ -23,6 +23,7 @@ EDGE_BATCH_SIZE = 10_000
 AlgorithmId: TypeAlias = Literal[
     "structured-simhash", "local-reuse", "hybrid-table-prose"
 ]
+PreprocessingProfile: TypeAlias = Literal["none", "govdoc-v1"]
 
 
 @dataclass(frozen=True)

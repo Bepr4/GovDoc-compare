@@ -12,6 +12,7 @@ venv/
 
 # 实验产出（大文件、中间结果）
 experiments/results/
+experiments/prepared/
 experiments/tmp/
 data/
 logs/

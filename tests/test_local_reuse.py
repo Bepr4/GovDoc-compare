@@ -499,6 +499,7 @@ def test_prose_scope_pipeline_keeps_table_context_without_table_matches(
         comparison_id="cmp-prose-scope",
         limits=RunLimits(),
         algorithm=_config(stream_scope="prose"),
+        preprocessing_profile="none",
     )
 
     assert summary.status == "completed"
@@ -541,6 +542,7 @@ def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -
         comparison_id="cmp-synthetic-2",
         limits=RunLimits(),
         algorithm=_config(),
+        preprocessing_profile="none",
     )
 
     assert summary.status == "completed"
@@ -585,6 +587,7 @@ def test_local_reuse_pipeline_writes_alignment_evidence(tmp_path, monkeypatch) -
         comparison_id="cmp-synthetic-2",
         limits=RunLimits(),
         algorithm=StructuredSimHashConfig(),
+        preprocessing_profile="none",
     )
     catalog = ResultCatalog(tmp_path / "experiments" / "results")
     assert {
@@ -672,6 +675,7 @@ def test_local_reuse_failure_publishes_safe_alignment_progress(
             comparison_id="cmp-synthetic-failure",
             limits=RunLimits(),
             algorithm=_config(),
+            preprocessing_profile="none",
         )
 
     assert sorted(path.name for path in output.iterdir()) == ["failure.json"]

@@ -61,6 +61,7 @@ def run_compare(
         comparison_id=f"cmp-{case_id}",
         limits=limits,
         algorithm=StructuredSimHashConfig(),
+        preprocessing_profile="none",
     )
 
 

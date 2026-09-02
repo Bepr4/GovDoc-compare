@@ -182,10 +182,10 @@ def validate_hybrid_table_prose(
     expected_hamming_threshold: int | None = None,
     expected_edit_threshold: float | None = None,
 ) -> None:
-    """Validate metric ownership and group namespaces in a schema-v5 hybrid."""
+    """Validate metric ownership and group namespaces in a hybrid result."""
 
-    if int(connection.execute("PRAGMA user_version").fetchone()[0]) != 5:
-        raise ResultInvariantError("hybrid result requires schema v5")
+    if int(connection.execute("PRAGMA user_version").fetchone()[0]) not in {5, 6}:
+        raise ResultInvariantError("hybrid result requires schema v5 or v6")
     invalid_edges = connection.execute(
         """SELECT COUNT(*) FROM evidence_edges e
         JOIN match_items li ON li.item_id = e.left_item_id

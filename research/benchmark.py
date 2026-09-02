@@ -47,6 +47,11 @@ def main(
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--output-prefix", default="legacy-baseline")
     parser.add_argument(
+        "--preprocessing-profile",
+        required=True,
+        choices=("none", "govdoc-v1"),
+    )
+    parser.add_argument(
         "--algorithm",
         action="append",
         required=True,
@@ -131,10 +136,59 @@ def main(
     selected_cases = tuple(args.case or CASES)
     timestamp = timestamp or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     records: list[dict[str, Any]] = []
+    preparations: list[dict[str, Any]] = []
     had_failure = False
 
-    for case_id in selected_cases:
+    for case_id in dict.fromkeys(selected_cases):
         documents = discover_documents(args.data_root, case_id)
+        bundle_id: str | None = None
+        if args.preprocessing_profile == "govdoc-v1":
+            print(
+                json.dumps(
+                    {
+                        "event": "prepare_started",
+                        "case_id": case_id,
+                        "document_count": len(documents),
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+            prepare_command = [
+                sys.executable,
+                "-m",
+                "govdoc_compare",
+                "prepare",
+                "--case-id",
+                case_id,
+                "--preprocessing-profile",
+                "govdoc-v1",
+            ]
+            for document in documents:
+                prepare_command.extend(
+                    ["--input", f"{document.document_id}={document.path}"]
+                )
+            completed = subprocess.run(
+                prepare_command,
+                cwd=repository_root,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            preparation = _prepare_record(case_id, completed)
+            preparations.append(preparation)
+            print(json.dumps(preparation, ensure_ascii=False), flush=True)
+            _write_summary(
+                results_root,
+                args.output_prefix,
+                timestamp,
+                records,
+                preparations,
+            )
+            if preparation["status"] == "failed":
+                had_failure = True
+                continue
+            bundle_id = str(preparation["bundle_id"])
         for run_number in range(1, args.runs + 1):
             comparison_id = f"cmp-{timestamp}-{case_id}-r{run_number}"
             for algorithm in dict.fromkeys(args.algorithm):
@@ -165,11 +219,15 @@ def main(
                     comparison_id,
                     "--case-id",
                     case_id,
+                    "--preprocessing-profile",
+                    args.preprocessing_profile,
                     "--output",
                     str(output_dir),
                     "--max-blocks",
                     str(args.max_blocks),
                 ]
+                if bundle_id is not None:
+                    command.extend(["--prepared-bundle", bundle_id])
                 if args.no_timeout:
                     command.append("--no-timeout")
                 else:
@@ -194,11 +252,14 @@ def main(
                 else:
                     selected_local_flags = ()
                 for name in selected_local_flags:
+                    command.extend(
+                        [f"--{name.replace('_', '-')}", str(getattr(args, name))]
+                    )
+                if bundle_id is None:
+                    for document in documents:
                         command.extend(
-                            [f"--{name.replace('_', '-')}", str(getattr(args, name))]
+                            ["--input", f"{document.document_id}={document.path}"]
                         )
-                for document in documents:
-                    command.extend(["--input", f"{document.document_id}={document.path}"])
                 completed = subprocess.run(
                     command,
                     cwd=repository_root,
@@ -217,11 +278,19 @@ def main(
                         "status": "failed",
                         "error_type": _safe_error_type(failure.get("error_type")),
                         "exit_code": completed.returncode,
+                        "preprocessing_profile": args.preprocessing_profile,
+                        "prepared_bundle_id": bundle_id,
                         **_safe_failure_diagnostics(failure),
                     }
                     records.append(record)
                     print(json.dumps(records[-1], ensure_ascii=False), flush=True)
-                    _write_summary(results_root, args.output_prefix, timestamp, records)
+                    _write_summary(
+                        results_root,
+                        args.output_prefix,
+                        timestamp,
+                        records,
+                        preparations,
+                    )
                     continue
 
                 manifest = json.loads(
@@ -243,10 +312,18 @@ def main(
                     "implementation_sha256": manifest["algorithm"][
                         "implementation_sha256"
                     ],
+                    "preprocessing_profile": args.preprocessing_profile,
+                    "prepared_bundle_id": bundle_id,
                 }
                 records.append(record)
                 print(json.dumps(record, ensure_ascii=False), flush=True)
-                _write_summary(results_root, args.output_prefix, timestamp, records)
+                _write_summary(
+                    results_root,
+                    args.output_prefix,
+                    timestamp,
+                    records,
+                    preparations,
+                )
     return 1 if had_failure else 0
 
 
@@ -276,13 +353,67 @@ def _write_summary(
     prefix: str,
     timestamp: str,
     records: list[dict[str, Any]],
+    preparations: list[dict[str, Any]],
 ) -> None:
     target = results_root / f"{prefix}-{timestamp}-benchmark-summary.json"
     target.write_text(
-        json.dumps({"schema_version": 2, "runs": records}, ensure_ascii=False, indent=2)
+        json.dumps(
+            {
+                "schema_version": 3,
+                "preparations": preparations,
+                "runs": records,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
         + "\n",
         encoding="utf-8",
     )
+
+
+def _prepare_record(case_id: str, completed: Any) -> dict[str, Any]:
+    if completed.returncode != 0:
+        return {
+            "event": "prepare_finished",
+            "case_id": case_id,
+            "status": "failed",
+            "exit_code": int(completed.returncode),
+        }
+    try:
+        payload = json.loads(completed.stdout)
+    except (AttributeError, TypeError, json.JSONDecodeError):
+        return {
+            "event": "prepare_finished",
+            "case_id": case_id,
+            "status": "failed",
+            "exit_code": 0,
+            "error_type": "InvalidPrepareSummary",
+        }
+    bundle_id = payload.get("bundle_id") if isinstance(payload, dict) else None
+    elapsed = (
+        payload.get("prepare_elapsed_seconds") if isinstance(payload, dict) else None
+    )
+    if (
+        not isinstance(bundle_id, str)
+        or re.fullmatch(r"[0-9a-f]{64}", bundle_id) is None
+        or not isinstance(elapsed, (int, float))
+        or isinstance(elapsed, bool)
+        or elapsed < 0
+    ):
+        return {
+            "event": "prepare_finished",
+            "case_id": case_id,
+            "status": "failed",
+            "exit_code": 0,
+            "error_type": "InvalidPrepareSummary",
+        }
+    return {
+        "event": "prepare_finished",
+        "case_id": case_id,
+        "status": "reused" if payload.get("status") == "reused" else "completed",
+        "bundle_id": bundle_id,
+        "prepare_elapsed_seconds": float(elapsed),
+    }
 
 
 def _read_failure(output_dir: Path) -> dict[str, Any]:
